@@ -121,6 +121,25 @@ pub fn system_time_to_unix_timestamp(t: std::time::SystemTime) -> u32 {
         .map_or(0, |duration| duration.as_secs().min(u32::MAX as u64) as u32)
 }
 
+/// Converts Windows NT 100-nanosecond intervals (since 1601-01-01) directly to
+/// Unix epoch seconds (`u32`), avoiding `SystemTime` conversion overhead.
+///
+/// Pre-1970 and zero timestamps clamp to `0`; values past year 2106 saturate
+/// to `u32::MAX`.
+#[inline]
+#[must_use]
+pub const fn nt_time_to_unix(nt_time: u64) -> u32 {
+    if nt_time == 0 {
+        return 0;
+    }
+    let secs = (nt_time / 10_000_000).saturating_sub(11_644_473_600);
+    if secs > u32::MAX as u64 {
+        u32::MAX
+    } else {
+        secs as u32
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::{Duration, SystemTime};

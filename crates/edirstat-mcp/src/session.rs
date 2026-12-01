@@ -84,7 +84,7 @@ impl Session {
             self.shared.scan_cancel.clone(),
             tx,
         )?;
-        let mut coordinator = Coordinator::new(rx, self.shared.clone());
+        let mut coordinator = Coordinator::new_headless(rx, self.shared.clone());
         coordinator.run_coordinator_loop(&path.to_string_lossy());
         let _ = handle.join();
 

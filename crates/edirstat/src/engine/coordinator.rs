@@ -10,7 +10,7 @@ pub use edirstat_core::state::SharedState;
 
 use super::traversal::{LocalId, ScanEvent};
 use crate::arena::{
-    FileArenaSnapshot, FileNode, NO_INDEX, NodeStorage, StringPool, precompute_dir_counts,
+    FastStringPoolBuilder, FileArenaSnapshot, FileNode, NO_INDEX, NodeStorage, StringPool,
 };
 
 pub struct Coordinator {
@@ -18,6 +18,9 @@ pub struct Coordinator {
     event_rx: Receiver<Vec<ScanEvent>>,
     /// Shared state wrapper for swapping snapshots
     shared_state: Arc<SharedState>,
+    /// Whether to publish intermediate live snapshots while scanning.
+    /// Enabled for interactive GUI scans; disabled for headless CLI/MCP runs.
+    live_snapshots: bool,
 }
 
 impl Coordinator {
@@ -25,14 +28,28 @@ impl Coordinator {
         Self {
             event_rx,
             shared_state,
+            live_snapshots: true,
+        }
+    }
+
+    /// Creates a coordinator optimized for headless scans (CLI, benchmarks,
+    /// CSV/snapshot export, MCP) where no UI consumes intermediate snapshots.
+    pub const fn new_headless(
+        event_rx: Receiver<Vec<ScanEvent>>,
+        shared_state: Arc<SharedState>,
+    ) -> Self {
+        Self {
+            event_rx,
+            shared_state,
+            live_snapshots: false,
         }
     }
 
     pub fn run_coordinator_loop(&mut self, root_path_str: &str) {
         self.shared_state.is_scanning.store(true, Ordering::SeqCst);
 
-        let mut arena = Vec::with_capacity(1024 * 1024); // Pre-allocate space for ~1M nodes
-        let mut string_pool = StringPool::new();
+        let mut arena = Vec::with_capacity(4096);
+        let mut string_pool = FastStringPoolBuilder::with_capacity(2048, 2048 * 16);
 
         // Local extension tracking in the background thread
         let mut ext_map: std::collections::HashMap<CompactString, (u64, u32), ahash::RandomState> =
@@ -42,10 +59,10 @@ impl Coordinator {
         let mut id_map: Vec<Vec<u32>> = Vec::new();
 
         // Track the last child inserted for each parent global index to ensure O(1) appends
-        let mut last_child_map: Vec<u32> = Vec::new();
+        let mut last_child_map: Vec<u32> = Vec::with_capacity(8192);
 
         // Register root directory node (Global ID 0)
-        let root_name_id = string_pool.get_or_insert(root_path_str.as_bytes());
+        let root_name_id = string_pool.intern_str(root_path_str);
         let root_node = FileNode::new(root_name_id, None, true, false, 0, 0);
         arena.push(root_node);
         last_child_map.push(NO_INDEX);
@@ -54,12 +71,16 @@ impl Coordinator {
         register_id(&mut id_map, 0, LocalId(0), 0);
 
         let mut last_publish = Instant::now();
-        let mut publish_interval = Duration::from_millis(100);
+        let mut publish_interval = Duration::from_millis(250);
         let mut dirty = false;
+        let mut direct_snapshot = None;
 
         while let Ok(batch) = self.event_rx.recv() {
             for event in batch {
                 match event {
+                    ScanEvent::DirectSnapshot(direct) => {
+                        direct_snapshot = Some(*direct);
+                    }
                     ScanEvent::DirDiscovered {
                         parent_worker_id,
                         child_worker_id,
@@ -74,7 +95,7 @@ impl Coordinator {
                         if let Some(parent_global_id) =
                             resolve_id(&id_map, parent_worker_id, local_parent_id)
                         {
-                            let name_id = string_pool.get_or_insert(name.as_bytes());
+                            let name_id = string_pool.intern_str(name.as_str());
                             let child_global_id = arena.len() as u32;
 
                             // Create the directory node with initial timestamps
@@ -133,7 +154,7 @@ impl Coordinator {
                         if let Some(parent_global_id) =
                             resolve_id(&id_map, parent_worker_id, local_parent_id)
                         {
-                            let name_id = string_pool.get_or_insert(name.as_bytes());
+                            let name_id = string_pool.intern_str(name.as_str());
                             let file_global_id = arena.len() as u32;
 
                             // Create file node (parent pointer is set)
@@ -167,13 +188,15 @@ impl Coordinator {
                                 file_global_id,
                             );
 
-                            // O(1) Background Live Extension Tracking
+                            // O(1) zero-allocation background live extension tracking on hit
                             let ext_slice = crate::arena::get_ext_slice(&name);
                             crate::arena::with_lowercase_ext(ext_slice, |ext_lowercased| {
-                                let ext = CompactString::new(ext_lowercased);
-                                let entry = ext_map.entry(ext).or_insert((0, 0));
-                                entry.0 += size;
-                                entry.1 += 1;
+                                if let Some(entry) = ext_map.get_mut(ext_lowercased) {
+                                    entry.0 += size;
+                                    entry.1 += 1;
+                                } else {
+                                    ext_map.insert(CompactString::new(ext_lowercased), (size, 1));
+                                }
                             });
 
                             dirty = true;
@@ -191,27 +214,27 @@ impl Coordinator {
                 }
             }
 
-            // Publish snapshot if dirty and scaled interval elapsed
-            if dirty && last_publish.elapsed() >= publish_interval {
+            // Publish intermediate snapshot if live updates are enabled and interval elapsed
+            if self.live_snapshots && dirty && last_publish.elapsed() >= publish_interval {
                 let current_size = arena.len();
 
                 // Dynamically scale updates to prevent main thread rendering stutter
+                // and minimize repeated full-arena clones on large scans.
                 publish_interval = if current_size > 500_000 {
-                    Duration::from_millis(1000)
+                    Duration::from_millis(1500)
                 } else if current_size > 100_000 {
-                    Duration::from_millis(500)
+                    Duration::from_millis(750)
                 } else {
-                    Duration::from_millis(100)
+                    Duration::from_millis(250)
                 };
 
-                // Propagate sizes bottom-up before publishing
+                // Propagate sizes and dir_counts in one cache-friendly reverse sweep
                 let mut published_arena = arena.clone();
-                propagate_all_sizes_bottom_up(&mut published_arena);
+                let dir_counts = Arc::new(propagate_all_sizes_and_dir_counts(&mut published_arena));
 
-                let dir_counts = Arc::new(precompute_dir_counts(&published_arena));
                 let snapshot = FileArenaSnapshot {
                     nodes: Arc::new(NodeStorage::Owned(published_arena)),
-                    string_pool: Arc::new(string_pool.clone()),
+                    string_pool: Arc::new(string_pool.snapshot()),
                     dir_counts,
                 };
                 self.shared_state.store_snapshot(snapshot);
@@ -242,14 +265,17 @@ impl Coordinator {
                 .extension_stats
                 .store(Arc::new(Vec::new()));
             self.shared_state.scan_stats.reset();
+        } else if let Some(direct) = direct_snapshot {
+            self.shared_state.store_snapshot(direct.snapshot);
+            self.shared_state
+                .extension_stats
+                .store(Arc::new(direct.extension_stats));
         } else {
-            // Final size propagation and metrics compilation upon loop exit
-            propagate_all_sizes_bottom_up(&mut arena);
-
-            let dir_counts = Arc::new(precompute_dir_counts(&arena));
+            // Final size propagation and dir counts in a single reverse sweep
+            let dir_counts = Arc::new(propagate_all_sizes_and_dir_counts(&mut arena));
             let snapshot = FileArenaSnapshot {
                 nodes: Arc::new(NodeStorage::Owned(arena)),
-                string_pool: Arc::new(string_pool),
+                string_pool: Arc::new(string_pool.finish()),
                 dir_counts,
             };
             self.shared_state.store_snapshot(snapshot);
@@ -266,22 +292,27 @@ impl Coordinator {
     }
 }
 
-/// Accumulates file sizes, counts, and latest timestamps from leaf nodes up
-/// to the root in a single, cache-friendly, reverse O(N) sweep.
-fn propagate_all_sizes_bottom_up(arena: &mut [FileNode]) {
+/// Accumulates file sizes, counts, latest timestamps, and subdirectory counts
+/// from leaf nodes up to the root in a single cache-friendly reverse O(N) sweep.
+///
+/// Requires the coordinator's topological invariant: every child node appears at
+/// a strictly greater index than its parent, and no orphaned nodes exist.
+pub(crate) fn propagate_all_sizes_and_dir_counts(arena: &mut [FileNode]) -> Vec<u32> {
+    let mut dir_counts = vec![0u32; arena.len()];
     for idx in (0..arena.len()).rev() {
         let parent = arena[idx].parent;
         if parent != NO_INDEX {
             let parent_idx = parent as usize;
+            let is_dir = arena[idx].is_directory();
             let size = arena[idx].size;
             let allocated = arena[idx].allocated;
-            let file_count = if arena[idx].is_directory() {
-                arena[idx].file_count
-            } else {
-                1
-            };
+            let file_count = if is_dir { arena[idx].file_count } else { 1 };
             let modified = arena[idx].modified_timestamp;
             let created = arena[idx].created_timestamp;
+
+            if is_dir {
+                dir_counts[parent_idx] += 1 + dir_counts[idx];
+            }
 
             // Update parent directly in contiguous slice memory
             let parent_node = &mut arena[parent_idx];
@@ -296,6 +327,14 @@ fn propagate_all_sizes_bottom_up(arena: &mut [FileNode]) {
             }
         }
     }
+    dir_counts
+}
+
+/// Accumulates file sizes, counts, and latest timestamps from leaf nodes up
+/// to the root in a single, cache-friendly, reverse O(N) sweep.
+#[cfg(test)]
+fn propagate_all_sizes_bottom_up(arena: &mut [FileNode]) {
+    let _ = propagate_all_sizes_and_dir_counts(arena);
 }
 
 #[inline]

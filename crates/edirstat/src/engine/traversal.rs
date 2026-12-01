@@ -14,6 +14,8 @@ use crossbeam::{
     channel::Sender,
     deque::{Injector, Worker},
 };
+use parking_lot::{Condvar, Mutex};
+use smallvec::SmallVec;
 
 pub use edirstat_core::{
     file_id::get_file_id,
@@ -29,11 +31,14 @@ pub struct ScanTask {
     pub path: PathBuf,
     pub parent_id: LocalId,
     pub worker_id: u8,
-    pub ancestors: smallvec::SmallVec<[(u64, u64); 16]>,
-    /// The device/volume identifier to restrict traversal within.
-    pub expected_device_id: Option<u64>,
-    /// Allowed secondary device identifier (e.g. macOS APFS Data volume paired with System root).
-    pub allowed_secondary_device_id: Option<u64>,
+    pub ancestors: SmallVec<[(u64, u64); 16]>,
+}
+
+/// Pre-built snapshot produced directly by a bulk engine (such as the NTFS MFT
+/// scanner), bypassing per-entry channel serialization and string re-interning.
+pub struct DirectScanSnapshot {
+    pub snapshot: crate::arena::FileArenaSnapshot,
+    pub extension_stats: Vec<(CompactString, u64, u32)>,
 }
 
 pub enum ScanEvent {
@@ -64,6 +69,7 @@ pub enum ScanEvent {
         worker_id: u8,
         local_id: LocalId,
     },
+    DirectSnapshot(Box<DirectScanSnapshot>),
 }
 
 pub struct TraversalEngine {
@@ -80,7 +86,14 @@ impl Default for TraversalEngine {
 impl TraversalEngine {
     #[must_use]
     pub fn new(stats: TraversalStats) -> Self {
-        let num_threads = thread::available_parallelism().map_or(4, std::num::NonZero::get);
+        let cores = thread::available_parallelism().map_or(4, std::num::NonZero::get);
+        // On Windows, NTFS kernel directory-enumeration locks and filesystem
+        // minifilters saturate around 8 concurrent walkers; spawning 16-32 threads
+        // triggers heavy kernel lock contention and thread-spawn overhead.
+        #[cfg(target_os = "windows")]
+        let num_threads = cores.clamp(4, 8);
+        #[cfg(not(target_os = "windows"))]
+        let num_threads = cores;
         Self { num_threads, stats }
     }
 
@@ -124,18 +137,32 @@ impl TraversalEngine {
                 }
             }
 
-            // Attempt raw MFT parsing on Windows only if partition is explicitly detected as NTFS
-            #[cfg(any(target_os = "windows", target_os = "linux"))]
+            // Attempt raw MFT parsing on Windows directly (opening `\\.\X:` fails in microseconds
+            // without admin rights, avoiding an expensive `sysinfo::Disks` refresh on every scan;
+            // the NTFS signature is verified from the boot sector inside `try_scan_mft`).
+            #[cfg(target_os = "windows")]
+            {
+                match super::mft::try_scan_mft(&root_path, &scan_cancel, &event_tx, &stats) {
+                    Ok(()) => {
+                        stats.scan_engine.store(SCAN_ENGINE_MFT, Ordering::SeqCst);
+                        return;
+                    }
+                    Err(_) => {
+                        stats.reset();
+                    }
+                }
+            }
+
+            // Attempt raw MFT parsing on Linux only if partition is detected as NTFS
+            #[cfg(target_os = "linux")]
             {
                 if super::mft::is_ntfs(&root_path) {
                     match super::mft::try_scan_mft(&root_path, &scan_cancel, &event_tx, &stats) {
                         Ok(()) => {
                             stats.scan_engine.store(SCAN_ENGINE_MFT, Ordering::SeqCst);
-                            // Raw scan was executed successfully, end thread execution
                             return;
                         }
                         Err(_) => {
-                            // Bypassed or failed raw access; fallback continues to parallel walker
                             stats.reset();
                         }
                     }
@@ -144,11 +171,11 @@ impl TraversalEngine {
 
             stats.scan_engine.store(SCAN_ENGINE_WALK, Ordering::SeqCst);
 
-            // Setup global injector for starting and overflow tasks
+            // Setup global injector for starting task
             let injector = Arc::new(Injector::new());
 
             // Build initial scan task
-            let root_id = (0, 0); // Placeholder for root
+            let root_id = (0, 0);
             let root_metadata = fs::metadata(&root_path);
             let root_file_id = root_metadata.as_ref().map_or(root_id, get_file_id);
             let (expected_device_id, allowed_secondary_device_id) = if same_filesystem {
@@ -160,48 +187,53 @@ impl TraversalEngine {
                 (None, None)
             };
 
+            let mut initial_ancestors = SmallVec::new();
+            if root_file_id != (0, 0) {
+                initial_ancestors.push(root_file_id);
+            }
+
             let initial_task = ScanTask {
-                path: root_path.clone(),
+                path: root_path,
                 parent_id: LocalId(0),
                 worker_id: 0,
-                ancestors: smallvec::smallvec![root_file_id],
-                expected_device_id,
-                allowed_secondary_device_id,
+                ancestors: initial_ancestors,
             };
             injector.push(initial_task);
 
-            // Create local worker queues and stealers
+            // Create local worker queues (LIFO for depth-first locality, peers steal shallowest FIFO end)
             let mut workers = Vec::with_capacity(num_threads);
             let mut stealers = Vec::with_capacity(num_threads);
             for _ in 0..num_threads {
-                let w = Worker::new_fifo();
+                let w = Worker::new_lifo();
                 let s = w.stealer();
                 workers.push(w);
                 stealers.push(s);
             }
 
             let stealers = Arc::new(stealers);
-            // In-flight task count: tasks queued anywhere plus tasks currently
-            // being scanned. Incremented when a task is queued (the root task
-            // here, subdirectories inside `scan_directory`), decremented only
-            // after a task's scan completes. New tasks are created exclusively
-            // by in-progress scans, so a zero count means no work remains
-            // anywhere and no more can ever appear. Counting busy workers
-            // instead would miss tasks sitting unpicked in local queues.
+            // In-flight task count: number of tasks currently queued in `injector`
+            // or any `local_worker`, plus tasks currently owned by an active worker
+            // (which may expand into its thread-private stack before decrementing).
+            // Incremented *before* publishing tasks to `local_worker`, decremented
+            // only once the worker finishes its task and drains its private stack.
             let in_flight_tasks = Arc::new(AtomicUsize::new(1)); // the root task
             let done = Arc::new(AtomicBool::new(false));
+            let idle_workers = Arc::new(AtomicUsize::new(0));
+            let wake_mutex = Arc::new(Mutex::new(()));
+            let wake_cvar = Arc::new(Condvar::new());
 
             let mut thread_handles = Vec::with_capacity(num_threads);
 
-            for worker_idx in 0..num_threads {
-                let local_worker = workers.remove(0);
+            for (worker_idx, local_worker) in workers.into_iter().enumerate() {
                 let stealers = stealers.clone();
                 let injector = injector.clone();
                 let in_flight_tasks = in_flight_tasks.clone();
                 let done = done.clone();
+                let idle_workers = idle_workers.clone();
+                let wake_mutex = wake_mutex.clone();
+                let wake_cvar = wake_cvar.clone();
                 let event_tx = event_tx.clone();
                 let scan_cancel = scan_cancel.clone();
-
                 let stats = stats.clone();
 
                 thread_handles.push(thread::spawn(move || {
@@ -212,67 +244,120 @@ impl TraversalEngine {
                         &stats,
                         &scan_cancel,
                         &in_flight_tasks,
+                        &idle_workers,
+                        &wake_cvar,
+                        expected_device_id,
+                        allowed_secondary_device_id,
                     );
+
+                    let num_stealers = stealers.len();
+                    let mut steal_start = (worker_idx + 1) % num_stealers.max(1);
 
                     loop {
                         if ctx.scan_cancel.load(Ordering::Relaxed) {
-                            done.store(true, Ordering::SeqCst);
+                            done.store(true, Ordering::Release);
+                            let _g = wake_mutex.lock();
+                            wake_cvar.notify_all();
+                            break;
                         }
-                        if done.load(Ordering::SeqCst) {
+                        if done.load(Ordering::Acquire) {
                             break;
                         }
 
-                        // Find a task
+                        // Find a task from local deque, global injector, or peer stealers
                         let task_opt = ctx.local_worker.pop().or_else(|| {
-                            // Try stealing from the global injector
-                            let mut steal_res = injector.steal();
-                            while steal_res.is_retry() {
-                                steal_res = injector.steal();
-                            }
-                            if let crossbeam::deque::Steal::Success(t) = steal_res {
-                                return Some(t);
+                            loop {
+                                match injector.steal_batch_and_pop(ctx.local_worker) {
+                                    crossbeam::deque::Steal::Success(t) => return Some(t),
+                                    crossbeam::deque::Steal::Empty => break,
+                                    crossbeam::deque::Steal::Retry => {}
+                                }
                             }
 
-                            // Work stealing: try stealing from other workers
-                            for i in 0..stealers.len() {
-                                if i == worker_idx {
+                            for offset in 0..num_stealers {
+                                let idx = (steal_start + offset) % num_stealers;
+                                if idx == worker_idx {
                                     continue;
                                 }
-                                let mut steal_res = stealers[i].steal();
-                                while steal_res.is_retry() {
-                                    steal_res = stealers[i].steal();
-                                }
-                                if let crossbeam::deque::Steal::Success(t) = steal_res {
-                                    return Some(t);
+                                loop {
+                                    match stealers[idx].steal_batch_and_pop(ctx.local_worker) {
+                                        crossbeam::deque::Steal::Success(t) => {
+                                            steal_start = (idx + 1) % num_stealers;
+                                            return Some(t);
+                                        }
+                                        crossbeam::deque::Steal::Empty => break,
+                                        crossbeam::deque::Steal::Retry => {}
+                                    }
                                 }
                             }
                             None
                         });
 
                         if let Some(task) = task_opt {
-                            // Process the directory scan task; its in-flight
-                            // count is released only once the scan completes.
-                            scan_directory(&task, &mut ctx);
-                            in_flight_tasks.fetch_sub(1, Ordering::SeqCst);
-                        } else {
-                            // No tasks available. Check termination condition.
-                            // A zero in-flight count is stable: no task is
-                            // queued anywhere, no scan is in progress, and only
-                            // in-progress scans can create new tasks.
-                            if in_flight_tasks.load(Ordering::SeqCst) == 0 {
-                                done.store(true, Ordering::SeqCst);
+                            ctx.private_stack.push(task);
+                            while let Some(curr_task) = ctx.private_stack.pop() {
+                                if ctx.scan_cancel.load(Ordering::Relaxed) {
+                                    ctx.private_stack.clear();
+                                    done.store(true, Ordering::Release);
+                                    let _g = wake_mutex.lock();
+                                    wake_cvar.notify_all();
+                                    break;
+                                }
+                                scan_directory(&curr_task, &mut ctx);
+                                ctx.maybe_share_private_work();
                             }
 
-                            if done.load(Ordering::SeqCst) {
+                            if in_flight_tasks.fetch_sub(1, Ordering::AcqRel) == 1 {
+                                done.store(true, Ordering::Release);
+                                let _g = wake_mutex.lock();
+                                wake_cvar.notify_all();
+                            }
+                        } else {
+                            if in_flight_tasks.load(Ordering::Acquire) == 0 {
+                                done.store(true, Ordering::Release);
+                                let _g = wake_mutex.lock();
+                                wake_cvar.notify_all();
                                 break;
                             }
 
-                            // Wait briefly to prevent spinning
-                            thread::sleep(Duration::from_micros(200));
+                            // Brief spin/yield before parking on the condvar to avoid
+                            // OS timer quantum latency (~15.6 ms sleep on Windows).
+                            let mut found_hint = false;
+                            for spin in 0..10 {
+                                if done.load(Ordering::Acquire)
+                                    || in_flight_tasks.load(Ordering::Acquire) == 0
+                                    || !injector.is_empty()
+                                {
+                                    found_hint = true;
+                                    break;
+                                }
+                                if spin < 6 {
+                                    std::hint::spin_loop();
+                                } else {
+                                    thread::yield_now();
+                                }
+                            }
+                            if found_hint {
+                                continue;
+                            }
+
+                            idle_workers.fetch_add(1, Ordering::AcqRel);
+                            {
+                                let mut guard = wake_mutex.lock();
+                                if !done.load(Ordering::Acquire)
+                                    && in_flight_tasks.load(Ordering::Acquire) > 0
+                                    && injector.is_empty()
+                                {
+                                    let _ =
+                                        wake_cvar.wait_for(&mut guard, Duration::from_micros(500));
+                                }
+                            }
+                            idle_workers.fetch_sub(1, Ordering::AcqRel);
                         }
                     }
 
-                    // Flush final events remaining in buffer
+                    // Flush remaining stats and events
+                    ctx.flush_stats();
                     ctx.flush();
                 }));
             }
@@ -287,18 +372,32 @@ impl TraversalEngine {
     }
 }
 
+const WALK_BATCH_SIZE: usize = 1024;
+const WALK_INITIAL_BATCH_CAP: usize = 256;
+const LOCAL_FILES_STAT_FLUSH: usize = 512;
+const LOCAL_DIRS_STAT_FLUSH: usize = 64;
+
 struct WorkerContext<'a> {
     worker_id: u8,
     local_id_counter: u32,
     event_buffer: Vec<ScanEvent>,
+    private_stack: Vec<ScanTask>,
+    local_files: usize,
+    local_dirs: usize,
+    local_bytes: usize,
     event_tx: &'a Sender<Vec<ScanEvent>>,
     local_worker: &'a Worker<ScanTask>,
     stats: &'a TraversalStats,
     scan_cancel: &'a Arc<AtomicBool>,
     in_flight_tasks: &'a AtomicUsize,
+    idle_workers: &'a AtomicUsize,
+    wake_cvar: &'a Condvar,
+    expected_device_id: Option<u64>,
+    allowed_secondary_device_id: Option<u64>,
 }
 
 impl<'a> WorkerContext<'a> {
+    #[expect(clippy::too_many_arguments)]
     fn new(
         worker_id: u8,
         event_tx: &'a Sender<Vec<ScanEvent>>,
@@ -306,34 +405,124 @@ impl<'a> WorkerContext<'a> {
         stats: &'a TraversalStats,
         scan_cancel: &'a Arc<AtomicBool>,
         in_flight_tasks: &'a AtomicUsize,
+        idle_workers: &'a AtomicUsize,
+        wake_cvar: &'a Condvar,
+        expected_device_id: Option<u64>,
+        allowed_secondary_device_id: Option<u64>,
     ) -> Self {
         Self {
             worker_id,
             local_id_counter: 1, // Root is 0, workers start generating local child IDs
-            event_buffer: Vec::with_capacity(1024),
+            event_buffer: Vec::with_capacity(WALK_INITIAL_BATCH_CAP),
+            private_stack: Vec::with_capacity(64),
+            local_files: 0,
+            local_dirs: 0,
+            local_bytes: 0,
             event_tx,
             local_worker,
             stats,
             scan_cancel,
             in_flight_tasks,
+            idle_workers,
+            wake_cvar,
+            expected_device_id,
+            allowed_secondary_device_id,
         }
     }
 
-    fn emit_event(&mut self, event: ScanEvent, force_flush: bool) {
+    #[inline]
+    fn emit_event(&mut self, event: ScanEvent) {
         self.event_buffer.push(event);
-        if self.event_buffer.len() >= 1024 || (force_flush && !self.event_buffer.is_empty()) {
-            let batch = std::mem::replace(&mut self.event_buffer, Vec::with_capacity(1024));
+        if self.event_buffer.len() >= WALK_BATCH_SIZE {
+            let batch = std::mem::replace(
+                &mut self.event_buffer,
+                Vec::with_capacity(WALK_INITIAL_BATCH_CAP),
+            );
             let _ = self.event_tx.send(batch);
         }
     }
 
+    #[inline]
     fn flush(&mut self) {
         if !self.event_buffer.is_empty() {
-            let batch = std::mem::replace(&mut self.event_buffer, Vec::with_capacity(1024));
+            let batch = std::mem::replace(
+                &mut self.event_buffer,
+                Vec::with_capacity(WALK_INITIAL_BATCH_CAP),
+            );
             let _ = self.event_tx.send(batch);
         }
     }
 
+    #[inline]
+    fn flush_stats(&mut self) {
+        if self.local_files > 0 {
+            self.stats
+                .files_scanned
+                .fetch_add(self.local_files, Ordering::Relaxed);
+            self.stats
+                .bytes_scanned
+                .fetch_add(self.local_bytes, Ordering::Relaxed);
+            self.local_files = 0;
+            self.local_bytes = 0;
+        }
+        if self.local_dirs > 0 {
+            self.stats
+                .dirs_scanned
+                .fetch_add(self.local_dirs, Ordering::Relaxed);
+            self.local_dirs = 0;
+        }
+    }
+
+    /// Publishes tasks to the shared work-stealing deque.
+    ///
+    /// Flushes `event_buffer` *before* pushing so that every shared task's
+    /// `DirDiscovered` event is guaranteed to precede its children in `event_tx`.
+    /// Increments `in_flight_tasks` *before* pushing so peers cannot race the
+    /// termination counter down to zero.
+    fn publish_shared_tasks<I>(&mut self, tasks: I, count: usize)
+    where
+        I: IntoIterator<Item = ScanTask>,
+    {
+        if count == 0 {
+            return;
+        }
+        self.flush();
+        self.in_flight_tasks.fetch_add(count, Ordering::AcqRel);
+        for task in tasks {
+            self.local_worker.push(task);
+        }
+        if self.idle_workers.load(Ordering::Relaxed) > 0 {
+            if count == 1 {
+                self.wake_cvar.notify_one();
+            } else {
+                self.wake_cvar.notify_all();
+            }
+        }
+    }
+
+    /// If peer workers are idle while we have accumulated work on our private
+    /// stack, offload the shallowest half (bottom of stack = largest subtrees)
+    /// to our stealable deque.
+    #[inline]
+    fn maybe_share_private_work(&mut self) {
+        let len = self.private_stack.len();
+        if len > 1 && self.idle_workers.load(Ordering::Relaxed) > 0 {
+            let share_count = len / 2;
+            self.flush();
+            self.in_flight_tasks
+                .fetch_add(share_count, Ordering::AcqRel);
+            for task in self.private_stack.drain(..share_count) {
+                self.local_worker.push(task);
+            }
+            if share_count == 1 {
+                self.wake_cvar.notify_one();
+            } else {
+                self.wake_cvar.notify_all();
+            }
+        }
+    }
+
+    #[inline]
     const fn next_local_id(&mut self) -> LocalId {
         let id = LocalId(self.local_id_counter);
         self.local_id_counter += 1;
@@ -348,23 +537,29 @@ fn scan_directory(task: &ScanTask, ctx: &mut WorkerContext<'_>) {
     let dir_path = &task.path;
     let parent_local_id = task.parent_id;
 
-    // Try reading directory entries
-    let Ok(entries) = fs::read_dir(dir_path) else {
-        if let Err(e) = fs::read_dir(dir_path)
-            && e.kind() == std::io::ErrorKind::PermissionDenied
-        {
-            ctx.emit_event(
-                ScanEvent::PermissionDenied {
+    // Try reading directory entries (single syscall on error path)
+    let entries = match fs::read_dir(dir_path) {
+        Ok(entries) => entries,
+        Err(e) => {
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                ctx.emit_event(ScanEvent::PermissionDenied {
                     worker_id: task.worker_id,
                     local_id: parent_local_id,
-                },
-                true,
-            );
+                });
+            }
+            return;
         }
-        return;
     };
 
-    ctx.stats.dirs_scanned.fetch_add(1, Ordering::Relaxed);
+    ctx.local_dirs += 1;
+    if ctx.local_dirs >= LOCAL_DIRS_STAT_FLUSH {
+        ctx.stats
+            .dirs_scanned
+            .fetch_add(ctx.local_dirs, Ordering::Relaxed);
+        ctx.local_dirs = 0;
+    }
+
+    let mut subdirs: SmallVec<[ScanTask; 8]> = SmallVec::new();
 
     for (entry_idx, entry_res) in entries.enumerate() {
         if entry_idx % 256 == 0 && ctx.scan_cancel.load(Ordering::Relaxed) {
@@ -380,17 +575,19 @@ fn scan_directory(task: &ScanTask, ctx: &mut WorkerContext<'_>) {
         if meta.is_dir {
             // Skip virtual filesystems, device nodes, network mounts, and macOS APFS
             // sub-volume mirror mount points when scanning the system root.
+            #[cfg(unix)]
             if should_skip_root_entry(&task.path, meta.name.as_str()) {
                 continue;
             }
 
             // Mount Point / Device boundary safety protection check
-            if is_device_boundary_crossed(
-                task.expected_device_id,
-                task.allowed_secondary_device_id,
-                meta.file_id.0,
-            ) {
-                // Do not descend into subdirectories across filesystem boundaries (e.g. /sys or /proc)
+            if ctx.expected_device_id.is_some()
+                && is_device_boundary_crossed(
+                    ctx.expected_device_id,
+                    ctx.allowed_secondary_device_id,
+                    meta.file_id.0,
+                )
+            {
                 continue;
             }
 
@@ -402,83 +599,90 @@ fn scan_directory(task: &ScanTask, ctx: &mut WorkerContext<'_>) {
             // Assign new local ID
             let child_local_id = ctx.next_local_id();
 
-            // Emit directory discovery event immediately (force flush) to prevent work-stealing races
-            ctx.emit_event(
-                ScanEvent::DirDiscovered {
-                    parent_worker_id: task.worker_id,
-                    child_worker_id: ctx.worker_id,
-                    local_parent_id: parent_local_id,
-                    local_child_id: child_local_id,
-                    name: meta.name,
-                    modified_timestamp: meta.modified_timestamp,
-                    created_timestamp: meta.created_timestamp,
-                    no_permission: meta.no_permission,
-                },
-                true,
-            );
+            // Buffer directory discovery event (flushed only if shared with peers)
+            ctx.emit_event(ScanEvent::DirDiscovered {
+                parent_worker_id: task.worker_id,
+                child_worker_id: ctx.worker_id,
+                local_parent_id: parent_local_id,
+                local_child_id: child_local_id,
+                name: meta.name,
+                modified_timestamp: meta.modified_timestamp,
+                created_timestamp: meta.created_timestamp,
+                no_permission: meta.no_permission,
+            });
 
-            // Create a new task and push to local queue
-            let mut new_ancestors = task.ancestors.clone();
-            if meta.file_id != (0, 0) {
-                new_ancestors.push(meta.file_id);
-            }
+            // Build child task (avoid cloning ancestors when empty)
+            let new_ancestors = if meta.file_id != (0, 0) {
+                let mut a = task.ancestors.clone();
+                a.push(meta.file_id);
+                a
+            } else if task.ancestors.is_empty() {
+                SmallVec::new()
+            } else {
+                task.ancestors.clone()
+            };
 
-            let new_task = ScanTask {
+            subdirs.push(ScanTask {
                 path: entry.path(),
                 parent_id: child_local_id,
                 worker_id: ctx.worker_id,
                 ancestors: new_ancestors,
-                expected_device_id: task.expected_device_id,
-                allowed_secondary_device_id: task.allowed_secondary_device_id,
-            };
-            ctx.local_worker.push(new_task);
-            // Keep the in-flight count nonzero for as long as queued work
-            // exists; this scan's own count is released after it returns, so
-            // the increment always precedes that decrement.
-            ctx.in_flight_tasks.fetch_add(1, Ordering::SeqCst);
+            });
         } else {
             // It's a file
-            ctx.stats.files_scanned.fetch_add(1, Ordering::Relaxed);
-            ctx.stats
-                .bytes_scanned
-                .fetch_add(meta.len as usize, Ordering::Relaxed);
+            ctx.local_files += 1;
+            ctx.local_bytes += meta.len as usize;
+            if ctx.local_files >= LOCAL_FILES_STAT_FLUSH {
+                ctx.stats
+                    .files_scanned
+                    .fetch_add(ctx.local_files, Ordering::Relaxed);
+                ctx.stats
+                    .bytes_scanned
+                    .fetch_add(ctx.local_bytes, Ordering::Relaxed);
+                ctx.local_files = 0;
+                ctx.local_bytes = 0;
+            }
 
-            ctx.emit_event(
-                ScanEvent::FileDiscovered {
-                    parent_worker_id: task.worker_id,
-                    local_parent_id: parent_local_id,
-                    name: meta.name,
-                    size: meta.len,
-                    allocated: meta.allocated,
-                    is_symlink: meta.is_symlink,
-                    is_dataless: meta.is_dataless,
-                    is_special: meta.is_special,
-                    modified_timestamp: meta.modified_timestamp,
-                    created_timestamp: meta.created_timestamp,
-                    no_permission: meta.no_permission,
-                },
-                false,
-            );
+            ctx.emit_event(ScanEvent::FileDiscovered {
+                parent_worker_id: task.worker_id,
+                local_parent_id: parent_local_id,
+                name: meta.name,
+                size: meta.len,
+                allocated: meta.allocated,
+                is_symlink: meta.is_symlink,
+                is_dataless: meta.is_dataless,
+                is_special: meta.is_special,
+                modified_timestamp: meta.modified_timestamp,
+                created_timestamp: meta.created_timestamp,
+                no_permission: meta.no_permission,
+            });
         }
     }
 
-    // Force flush events after completing a directory scan to keep coordinator updated
-    ctx.emit_event(
-        ScanEvent::FileDiscovered {
-            parent_worker_id: task.worker_id,
-            local_parent_id: parent_local_id,
-            name: CompactString::default(),
-            size: 0,
-            allocated: 0,
-            is_symlink: false,
-            is_dataless: false,
-            is_special: false,
-            modified_timestamp: 0,
-            created_timestamp: 0,
-            no_permission: false,
-        },
-        true,
-    );
+    // Dispatch discovered subdirectories:
+    // - 0 subdirs (leaf): zero flushes, zero queue/atomic overhead.
+    // - 1 subdir (chain): stay on private stack (zero flushes, zero stealing races).
+    // - 2+ subdirs: keep one on private stack and publish the rest only when peers
+    //   are idle or our shared deque is empty; otherwise keep on private stack.
+    match subdirs.len() {
+        0 => {}
+        1 => {
+            if let Some(only) = subdirs.pop() {
+                ctx.private_stack.push(only);
+            }
+        }
+        _ => {
+            if ctx.idle_workers.load(Ordering::Acquire) > 0 || ctx.local_worker.is_empty() {
+                if let Some(local_first) = subdirs.pop() {
+                    let shared_count = subdirs.len();
+                    ctx.publish_shared_tasks(subdirs, shared_count);
+                    ctx.private_stack.push(local_first);
+                }
+            } else {
+                ctx.private_stack.extend(subdirs);
+            }
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -543,6 +747,7 @@ pub(crate) const fn is_device_boundary_crossed(
 ///
 /// Prevents recursion into virtual filesystems, device nodes, transient mounts,
 /// and macOS APFS volume mirrors (`/Volumes`, `/System/Volumes`).
+#[cfg(any(unix, test))]
 #[must_use]
 pub(crate) fn should_skip_root_entry(task_path: &Path, name: &str) -> bool {
     // 1. Direct children of the system root ("/")

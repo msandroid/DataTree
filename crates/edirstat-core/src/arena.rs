@@ -252,11 +252,17 @@ impl StringPool {
     /// `Building` interner first so new strings can be deduplicated against the
     /// existing ones. This makes a loaded snapshot safe to rescan.
     pub fn get_or_insert(&mut self, s: &[u8]) -> StringId {
+        let s_str = std::str::from_utf8(s).unwrap_or("");
+        self.get_or_insert_str(s_str)
+    }
+
+    /// Inserts (or deduplicates) a valid UTF-8 base name without re-validating UTF-8.
+    #[inline]
+    pub fn get_or_insert_str(&mut self, s: &str) -> StringId {
         self.ensure_building();
         if let StringPoolState::Building(interner) = &mut self.state {
-            let s_str = std::str::from_utf8(s).unwrap_or("");
             // Allocation-free probe; clones/creates an ArenaString only on a cache miss.
-            StringId(interner.intern_ref(s_str).unwrap_or(0))
+            StringId(interner.intern_ref(s).unwrap_or(0))
         } else {
             StringId(0)
         }
@@ -334,6 +340,139 @@ impl StringPool {
             });
         }
         self.state = StringPoolState::Building(interner);
+    }
+}
+
+#[derive(Copy, Clone, Default)]
+struct InternSlot {
+    hash_tag: u32,
+    /// `string_id + 1`, or `0` for an empty slot.
+    id_plus_1: u32,
+}
+
+/// High-throughput, flat-arena string interner that builds a deduplicated
+/// [`StringPool`] directly in its `Frozen` representation with zero per-string
+/// heap allocations.
+pub struct FastStringPoolBuilder {
+    arena: String,
+    offsets: Vec<u32>,
+    /// Open-addressing hash table storing `(hash_tag, string_id + 1)`.
+    /// Storing the upper 32 bits of the hash avoids touching `offsets` or
+    /// `arena` on probe collisions (~0 false positives across 4B hashes).
+    table: Vec<InternSlot>,
+    mask: usize,
+    hasher: ahash::RandomState,
+}
+
+impl FastStringPoolBuilder {
+    /// Creates a builder pre-sized for roughly `estimated_unique` unique strings
+    /// totaling `estimated_bytes` of UTF-8 text.
+    #[must_use]
+    pub fn with_capacity(estimated_unique: usize, estimated_bytes: usize) -> Self {
+        let table_len = estimated_unique
+            .saturating_mul(2)
+            .next_power_of_two()
+            .max(64);
+        let mut offsets = Vec::with_capacity(estimated_unique.saturating_add(1));
+        offsets.push(0);
+        Self {
+            arena: String::with_capacity(estimated_bytes),
+            offsets,
+            table: vec![InternSlot::default(); table_len],
+            mask: table_len - 1,
+            hasher: ahash::RandomState::new(),
+        }
+    }
+
+    /// Interns a valid UTF-8 string slice, returning its deduplicated [`StringId`].
+    #[inline]
+    pub fn intern_str(&mut self, s: &str) -> StringId {
+        let unique_count = self.offsets.len() - 1;
+        if unique_count.saturating_mul(2) >= self.table.len() {
+            self.grow();
+        }
+
+        let hash = self.hasher.hash_one(s);
+        let hash_tag = (hash >> 32) as u32;
+        let mut slot = (hash as usize) & self.mask;
+        let s_bytes = s.as_bytes();
+        let arena_bytes = self.arena.as_bytes();
+
+        loop {
+            let entry = self.table[slot];
+            if entry.id_plus_1 == 0 {
+                let id = unique_count as u32;
+                let Some(next_end) = self
+                    .arena
+                    .len()
+                    .checked_add(s.len())
+                    .and_then(|v| u32::try_from(v).ok())
+                else {
+                    return StringId(0);
+                };
+                if id == u32::MAX {
+                    return StringId(0);
+                }
+                self.arena.push_str(s);
+                self.offsets.push(next_end);
+                self.table[slot] = InternSlot {
+                    hash_tag,
+                    id_plus_1: id + 1,
+                };
+                return StringId(id);
+            }
+
+            if entry.hash_tag == hash_tag {
+                let id = (entry.id_plus_1 - 1) as usize;
+                let start = self.offsets[id] as usize;
+                let end = self.offsets[id + 1] as usize;
+                if &arena_bytes[start..end] == s_bytes {
+                    return StringId(id as u32);
+                }
+            }
+            slot = (slot + 1) & self.mask;
+        }
+    }
+
+    #[cold]
+    fn grow(&mut self) {
+        let new_len = self.table.len().saturating_mul(2).max(64);
+        let new_mask = new_len - 1;
+        let mut new_table = vec![InternSlot::default(); new_len];
+        let unique_count = self.offsets.len() - 1;
+
+        for id in 0..unique_count {
+            let start = self.offsets[id] as usize;
+            let end = self.offsets[id + 1] as usize;
+            let s = &self.arena[start..end];
+            let hash = self.hasher.hash_one(s);
+            let hash_tag = (hash >> 32) as u32;
+            let mut slot = (hash as usize) & new_mask;
+            while new_table[slot].id_plus_1 != 0 {
+                slot = (slot + 1) & new_mask;
+            }
+            new_table[slot] = InternSlot {
+                hash_tag,
+                id_plus_1: (id as u32) + 1,
+            };
+        }
+
+        self.table = new_table;
+        self.mask = new_mask;
+    }
+
+    /// Produces a read-only [`StringPool`] snapshot via contiguous buffer copies
+    /// (much faster than cloning a hash-based `Interner`).
+    #[must_use]
+    pub fn snapshot(&self) -> StringPool {
+        StringPool::frozen(Arc::from(self.arena.as_str()), self.offsets.clone())
+    }
+
+    /// Consumes the builder and returns the finished [`StringPool`] without
+    /// rebuilding or re-allocating the string data.
+    #[must_use]
+    pub fn finish(self) -> StringPool {
+        StringPool::frozen(Arc::from(self.arena.into_boxed_str()), self.offsets)
     }
 }
 
@@ -481,15 +620,20 @@ pub fn precompute_dir_counts(nodes: &[FileNode]) -> Vec<u32> {
                 }
             }
         } else {
-            // Schedule the leave-visit, then descend into the child chain.
+            // Schedule the leave-visit, then descend only into directory children.
+            // File nodes never contribute to subdirectory counts, so skipping them
+            // avoids pushing ~85-95% of arena entries onto the traversal stack.
             stack.push((idx, true));
             let mut curr = node.first_child;
             while curr != NO_INDEX {
                 if curr as usize >= nodes.len() {
                     break;
                 }
-                stack.push((curr, false));
-                curr = nodes[curr as usize].next_sibling;
+                let child = &nodes[curr as usize];
+                if child.is_directory() {
+                    stack.push((curr, false));
+                }
+                curr = child.next_sibling;
             }
         }
     }
@@ -1078,6 +1222,36 @@ mod tests {
         // The non-ASCII fallback lowercases the haystack before searching.
         assert!(contains_case_insensitive("HÉLLÖ WÖRLD", "héllö"));
     }
+
+    #[test]
+    fn test_fast_string_pool_builder_dedup_and_thaw() {
+        let mut builder = FastStringPoolBuilder::with_capacity(8, 64);
+        let id_a = builder.intern_str("alpha.txt");
+        let id_b = builder.intern_str("beta.rs");
+        let id_a2 = builder.intern_str("alpha.txt");
+        let id_c = builder.intern_str("日本語.png");
+
+        assert_eq!(id_a, id_a2);
+        assert_ne!(id_a, id_b);
+        assert_ne!(id_b, id_c);
+
+        let snap = builder.snapshot();
+        assert_eq!(snap.get(id_a), Some("alpha.txt"));
+        assert_eq!(snap.get(id_b), Some("beta.rs"));
+        assert_eq!(snap.get(id_c), Some("日本語.png"));
+
+        let mut pool = builder.finish();
+        assert_eq!(pool.get(id_a), Some("alpha.txt"));
+        assert_eq!(pool.get(id_b), Some("beta.rs"));
+        assert_eq!(pool.get(id_c), Some("日本語.png"));
+
+        // Thawing back to Building must preserve every existing handle id.
+        assert_eq!(pool.get_or_insert_str("alpha.txt"), id_a);
+        assert_eq!(pool.get_or_insert_str("beta.rs"), id_b);
+        assert_eq!(pool.get_or_insert_str("日本語.png"), id_c);
+        let id_d = pool.get_or_insert_str("gamma.bin");
+        assert_eq!(pool.get(id_d), Some("gamma.bin"));
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1099,7 +1273,11 @@ pub struct EntryMetadata {
 impl EntryMetadata {
     pub fn from_dir_entry(entry: &std::fs::DirEntry) -> Option<Self> {
         let metadata_res = entry.metadata();
-        let name = entry.file_name().to_string_lossy().into();
+        let file_name = entry.file_name();
+        let name = file_name.to_str().map_or_else(
+            || CompactString::from(file_name.to_string_lossy()),
+            CompactString::new,
+        );
 
         match metadata_res {
             Ok(metadata) => {
@@ -1119,14 +1297,33 @@ impl EntryMetadata {
                 let len = metadata.len();
                 let allocated = crate::fs_utils::allocated_len(&metadata);
 
-                let modified_timestamp = metadata
-                    .modified()
-                    .map_or(0, crate::time_utils::system_time_to_unix_timestamp);
-                let created_timestamp = metadata
-                    .created()
-                    .map_or(0, crate::time_utils::system_time_to_unix_timestamp);
+                #[cfg(windows)]
+                let (modified_timestamp, created_timestamp) = {
+                    use std::os::windows::fs::MetadataExt as _;
+                    (
+                        crate::time_utils::nt_time_to_unix(metadata.last_write_time()),
+                        crate::time_utils::nt_time_to_unix(metadata.creation_time()),
+                    )
+                };
 
-                let file_id = crate::file_id::get_file_id(&metadata);
+                #[cfg(not(windows))]
+                let (modified_timestamp, created_timestamp) = (
+                    metadata
+                        .modified()
+                        .map_or(0, crate::time_utils::system_time_to_unix_timestamp),
+                    metadata
+                        .created()
+                        .map_or(0, crate::time_utils::system_time_to_unix_timestamp),
+                );
+
+                // On Windows, `DirEntry::metadata()` is populated from `WIN32_FIND_DATAW`,
+                // which never carries volume serial / file index unless opened by handle.
+                // Only directories ever consult `file_id` during traversal.
+                let file_id = if cfg!(windows) && !is_dir {
+                    (0, 0)
+                } else {
+                    crate::file_id::get_file_id(&metadata)
+                };
 
                 Some(Self {
                     name,

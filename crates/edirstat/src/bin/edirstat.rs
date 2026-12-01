@@ -117,7 +117,7 @@ fn run_benchmark(
         tx,
     )?;
 
-    let mut coordinator = edirstat::coordinator::Coordinator::new(rx, shared_state);
+    let mut coordinator = edirstat::coordinator::Coordinator::new_headless(rx, shared_state);
     coordinator.run_coordinator_loop(&path.to_string_lossy());
 
     let _ = handle.join();
@@ -183,7 +183,8 @@ fn run_headless_scan_and_save(
         tx,
     )?;
 
-    let mut coordinator = edirstat::coordinator::Coordinator::new(rx, shared_state.clone());
+    let mut coordinator =
+        edirstat::coordinator::Coordinator::new_headless(rx, shared_state.clone());
     coordinator.run_coordinator_loop(&scan_path.to_string_lossy());
 
     let _ = handle.join();
@@ -235,7 +236,8 @@ fn scan_directory(
         shared_state.scan_cancel.clone(),
         tx,
     )?;
-    let mut coordinator = edirstat::coordinator::Coordinator::new(rx, shared_state.clone());
+    let mut coordinator =
+        edirstat::coordinator::Coordinator::new_headless(rx, shared_state.clone());
     coordinator.run_coordinator_loop(&path.to_string_lossy());
     let _ = handle.join();
     Ok(shared_state)

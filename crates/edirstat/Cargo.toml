@@ -25,6 +25,9 @@ include = [
     "/LICENSE",
 ]
 
+[package.metadata.cargo-shear]
+ignored = ["crc-fast"]
+
 [features]
 default = ["online", "gui"]
 gui = ["dep:edirstat-gui", "dep:eframe", "dep:cli-or-gui"]
