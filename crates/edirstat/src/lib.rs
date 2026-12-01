@@ -33,9 +33,9 @@
 //! desktop GUI binary. See the [repository](https://github.com/xangelix/edirstat)
 //! for full documentation and the companion crates `edirstat-core` and
 //! `edirstat-gui`.
-// --- Feature Gates ---
-#![cfg_attr(windows, feature(windows_by_handle))]
 
+#[cfg(feature = "gui")]
+pub mod cli_entry;
 pub mod engine;
 
 pub use edirstat_core::{EdirstatError, arena, csv, fs_utils, snapshot, time_utils};

@@ -41,7 +41,7 @@ The product name is **DataTree**. Internal crate names remain `edirstat*` so ups
 | Topic | Detail |
 |---|---|
 | **Administrator** | NTFS `$MFT` scanning requires elevation. Without it, DataTree uses a parallel directory walk. The status bar shows `Engine: MFT` or `Engine: Walk`. |
-| **Toolchain** | Windows builds need the **nightly** Rust toolchain (`windows_by_handle`). See `rust-toolchain.toml`. |
+| **Toolchain** | Desktop builds use **stable** Rust (see `rust-toolchain.toml`). Only the WebAssembly viewer (`scripts/build_web.sh`) uses a pinned nightly toolchain for `-Zbuild-std` atomics. |
 | **SmartScreen** | Local unsigned `datatree.exe` builds may trigger SmartScreen. That is expected until you sign the binary. |
 | **Speed** | Scan speed is **not** guaranteed to beat WizTree or other tools. Use `--bench-ui` on your own machine instead of relying on third-party comparison tables. |
 
@@ -55,7 +55,7 @@ The product name is **DataTree**. Internal crate names remain `edirstat*` so ups
 git clone https://github.com/msandroid/DataTree.git
 cd DataTree
 
-# Nightly is required on Windows.
+# Builds on stable Rust.
 cargo build --release -p edirstat -p edirstat-mcp
 ```
 

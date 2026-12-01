@@ -3,11 +3,12 @@ name: CI Pipeline
 on:
   push:
     branches:
-      - "**"
+      - main
+      - dev
   pull_request:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   test-linux:
@@ -15,7 +16,7 @@ jobs:
     runs-on: ubuntu-latest
     container:
       image: registry.gitlab.com/xangelix-pub/containers/arch-rust-nightly-pin-common:latest
-      options: --user root # How I wish this were GitLab
+      options: --user root
 
     steps:
       - uses: actions/checkout@v7
@@ -45,12 +46,7 @@ jobs:
         run: ./scripts/check.sh fonts
 
       - name: Verify licenses matching committed ones
-        run: |
-          if ! command -v cargo-about &> /dev/null; then
-            echo "cargo-about not found, installing..."
-            pacman -Syu --noconfirm --needed cargo-about
-          fi
-          ./scripts/check.sh licenses
+        run: ./scripts/check.sh licenses
 
   test-macos:
     name: Tests (macOS Native)
@@ -62,7 +58,7 @@ jobs:
       - name: Install Rust Toolchain
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: nightly-2026-07-15
+          toolchain: stable
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@nextest
@@ -98,6 +94,7 @@ jobs:
       - name: Stage Artifact
         run: |
           mkdir -p staging
+          cp target/release/datatree staging/datatree-linux-x86_64
           cp target/release/edirstat staging/edirstat-linux-x86_64
           if [ -f target/release/datatree-mcp ]; then
             cp target/release/datatree-mcp staging/datatree-mcp-linux-x86_64
@@ -106,8 +103,10 @@ jobs:
       - name: Upload Asset as Artifact
         uses: actions/upload-artifact@v7
         with:
-          name: edirstat-linux-x86_64
-          path: staging/edirstat-linux-x86_64
+          name: datatree-linux-x86_64
+          path: |
+            staging/datatree-linux-x86_64
+            staging/edirstat-linux-x86_64
 
       - name: Upload MCP helper as Artifact
         uses: actions/upload-artifact@v7
@@ -138,9 +137,6 @@ jobs:
         run: |
           pacman -Syu --noconfirm binaryen
 
-      - name: Add WebAssembly target
-        run: rustup target add wasm32-unknown-unknown
-
       - name: Install wasm-bindgen-cli matching lockfile
         run: |
           cargo install wasm-bindgen-cli --version $(grep -A 1 'name = "wasm-bindgen"' Cargo.lock | grep version | cut -d '"' -f 2)
@@ -168,7 +164,7 @@ jobs:
       - name: Install Rust Toolchain
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: nightly-2026-07-15
+          toolchain: stable
           target: x86_64-pc-windows-msvc
 
       - name: Cache dependencies
@@ -193,28 +189,27 @@ jobs:
       - name: Compile Inno Setup Installer
         shell: powershell
         run: |
-          # 1. Extract the version string from Cargo.toml
           $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"(.*?)"').Matches.Groups[1].Value
           echo "Detected Cargo Version: $version"
-
-          # 2. Compile passing the version dynamically
           & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /DAppVersion=$version installer.iss
 
       - name: Prepare Portable ZIP
         run: |
           mkdir -Force staging
           $zipItems = @(
-            "target\release\edirstat.exe",
             "target\release\datatree.exe",
-            "target\release\datatree-mcp.exe"
+            "target\release\edirstat.exe",
+            "target\release\datatree-mcp.exe",
+            "LICENSE",
+            "README.md"
           ) | Where-Object { Test-Path $_ }
-          compress-archive -Path $zipItems -DestinationPath staging\edirstat-windows-portable-x86_64.zip -Force
+          Compress-Archive -Path $zipItems -DestinationPath staging\datatree-windows-portable-x86_64.zip -Force
 
       - name: Upload Portable ZIP as Artifact
         uses: actions/upload-artifact@v7
         with:
-          name: edirstat-windows-portable-x86_64.zip
-          path: staging\edirstat-windows-portable-x86_64.zip
+          name: datatree-windows-portable-x86_64.zip
+          path: staging\datatree-windows-portable-x86_64.zip
 
       - name: Upload Installer as Artifact
         uses: actions/upload-artifact@v7
@@ -237,7 +232,7 @@ jobs:
       - name: Install Rust Toolchain
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: nightly-2026-07-15
+          toolchain: stable
           targets: ${{ matrix.target }}
 
       - name: Cache dependencies
@@ -261,14 +256,13 @@ jobs:
     runs-on: ubuntu-latest
     container:
       image: registry.gitlab.com/xangelix-pub/containers/arch
-      options: --user root # How I wish this were GitLab
+      options: --user root
     needs: [build-wasm]
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev')
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') && vars.ENABLE_CF_DEPLOY == 'true'
 
     permissions:
       contents: read
 
-    # Allow only one concurrent deployment per branch
     concurrency:
       group: "cloudflare-deploy-${{ github.ref }}"
       cancel-in-progress: true
@@ -310,4 +304,3 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-

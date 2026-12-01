@@ -1342,6 +1342,7 @@ dependencies = [
  "serde",
  "thiserror 2.0.20",
  "trash",
+ "winapi-util",
  "xgx_intern",
  "zstd",
 ]
@@ -1483,9 +1484,9 @@ dependencies = [
 
 [[package]]
 name = "egui-table-kit"
-version = "0.6.1"
+version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "82a4c1a8c2fcb21bdb01bc208c57a854b3fb97c50058e4f897f20df536c1b0ab"
+checksum = "4576bed82e84218e9a99d707d6ecaf05a471c7cec2433de4edf3dc8e25edf53b"
 dependencies = [
  "ahash",
  "bitflags 2.13.1",

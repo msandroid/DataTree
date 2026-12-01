@@ -14,6 +14,16 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
+if ! command -v rustup >/dev/null 2>&1; then
+    echo "error: build_web.sh requires rustup (pinned nightly toolchain)" >&2
+    exit 1
+fi
+
+# Pinned nightly with rust-src (for -Zbuild-std) and the wasm32 target.
+# Idempotent no-op when already installed.
+TOOLCHAIN="nightly-2026-07-15"
+rustup toolchain install "$TOOLCHAIN" --component rust-src --target wasm32-unknown-unknown
+
 GUI_CRATE="crates/edirstat-gui"
 DIST="$GUI_CRATE/dist"
 BIN_NAME="edirstat-web"
@@ -25,8 +35,8 @@ WASM_OPT_FEATURES=(
     --enable-multivalue
 )
 
-echo "==> Building $BIN_NAME (release, wasm32-unknown-unknown)"
-RUSTFLAGS="${RUSTFLAGS:-} -D warnings" cargo build -p edirstat-gui --bin "$BIN_NAME" --target wasm32-unknown-unknown --release
+echo "==> Building $BIN_NAME (release, wasm32-unknown-unknown, $TOOLCHAIN)"
+RUSTFLAGS="${RUSTFLAGS:-} -D warnings" cargo +"$TOOLCHAIN" build -p edirstat-gui --bin "$BIN_NAME" --target wasm32-unknown-unknown --release
 
 echo "==> Running wasm-bindgen"
 rm -rf "$DIST"

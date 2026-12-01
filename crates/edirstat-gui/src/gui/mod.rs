@@ -951,8 +951,10 @@ impl GuiApp {
             .current_scan_path
             .as_ref()
             .and_then(|p| p.file_name())
-            .map(|s| format!("{}.csv", s.to_string_lossy()))
-            .unwrap_or_else(|| "datatree.csv".to_string());
+            .map_or_else(
+                || "datatree.csv".to_string(),
+                |s| format!("{}.csv", s.to_string_lossy()),
+            );
 
         let files_only = self.explorer_tab == file_view::ExplorerTab::Files;
 
@@ -999,12 +1001,13 @@ impl GuiApp {
             let pulse = 0.5f64.mul_add((time * 3.0).sin(), 0.5) as f32; // gentle pulsing between 0.0 and 1.0
 
             // Pulsing background and border with theme's scanning color
-            let fill_color = theme::get_color_scanning().linear_multiply(pulse * 0.12 + 0.04);
-            let border_color = theme::get_color_scanning().linear_multiply(pulse * 0.35 + 0.15);
+            let fill_color = theme::get_color_scanning().linear_multiply(pulse.mul_add(0.12, 0.04));
+            let border_color =
+                theme::get_color_scanning().linear_multiply(pulse.mul_add(0.35, 0.15));
             let text_color = if theme::get_current_theme() == theme::AppTheme::Light {
                 egui::Color32::from_rgb(28, 28, 30)
             } else {
-                theme::COLOR_WHITE.linear_multiply(pulse * 0.15 + 0.85)
+                theme::COLOR_WHITE.linear_multiply(pulse.mul_add(0.15, 0.85))
             };
             let hover_active_text = if theme::get_current_theme() == theme::AppTheme::Light {
                 egui::Color32::from_rgb(28, 28, 30)
@@ -1761,9 +1764,11 @@ impl GuiApp {
                                         if has_any {
                                             for (i, &node_idx) in group.nodes.iter().enumerate() {
                                                 let path_str = snapshot.get_full_path(node_idx);
-                                                if let Ok(meta) = std::fs::metadata(path_str) {
-                                                    let file_id =
-                                                        crate::file_id::get_file_id(&meta);
+                                                if let Ok(meta) = std::fs::metadata(&path_str) {
+                                                    let file_id = crate::file_id::get_file_id(
+                                                        std::path::Path::new(&path_str),
+                                                        &meta,
+                                                    );
                                                     if i < group.file_ids.len() {
                                                         group.file_ids[i] = file_id;
                                                     }

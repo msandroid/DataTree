@@ -29,7 +29,15 @@ const FLAG_IS_SYMLINK: u8 = 1 << 1;
 const FLAG_HAS_ATTR_LIST: u8 = 1 << 2;
 const FLAG_UNTRUSTED_SIZE: u8 = 1 << 3;
 const FLAG_EXTENSION_RECORD: u8 = 1 << 4;
+const FLAG_DATALESS: u8 = 1 << 5;
 const FLAG_PRESENT: u8 = 1 << 7;
+
+const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+const IO_REPARSE_TAG_CLOUD_MASK: u32 = 0xFFFF_0FFF;
+const IO_REPARSE_TAG_CLOUD: u32 = 0x9000_001A;
+const FILE_ATTRIBUTE_OFFLINE: u32 = 0x0000_1000;
+const FILE_ATTRIBUTE_UNPINNED: u32 = 0x0010_0000;
 
 // Windows kernel storage flags for raw sector-aligned direct I/O
 #[cfg(target_os = "windows")]
@@ -369,15 +377,16 @@ fn parse_mft0_data_runs(record_data: &[u8]) -> (Vec<DataRun>, u64) {
     (Vec::new(), 0)
 }
 
-/// Extracts standard info timestamps (created, modified) from an attribute payload.
+/// Extracts standard info timestamps (`created`, `modified`) and DOS file
+/// attributes from a resident `$STANDARD_INFORMATION` (`0x10`) attribute.
 #[inline]
-fn parse_standard_information_timestamps(payload: &[u8]) -> Option<(u32, u32)> {
+fn parse_standard_information(payload: &[u8]) -> Option<(u32, u32, u32)> {
     if payload.len() < 24 {
         return None;
     }
     let val_offset = u16::from_le_bytes([payload[20], payload[21]]) as usize;
     if val_offset + 16 <= payload.len() {
-        let std_info = &payload[val_offset..val_offset + 16];
+        let std_info = &payload[val_offset..];
         let created = nt_time_to_unix(u64::from_le_bytes([
             std_info[0],
             std_info[1],
@@ -398,7 +407,12 @@ fn parse_standard_information_timestamps(payload: &[u8]) -> Option<(u32, u32)> {
             std_info[14],
             std_info[15],
         ]));
-        Some((created, modified))
+        let dos_attrs = if std_info.len() >= 36 {
+            u32::from_le_bytes([std_info[32], std_info[33], std_info[34], std_info[35]])
+        } else {
+            0
+        };
+        Some((created, modified, dos_attrs))
     } else {
         None
     }
@@ -433,6 +447,8 @@ fn parse_record_single_pass(
     let mut named_allocated = 0u64;
     let mut has_attr_list = false;
     let mut has_reparse_point = false;
+    let mut reparse_tag: Option<u32> = None;
+    let mut dos_attrs = 0u32;
     let mut fallback_size = 0u64;
     let mut modified = 0u32;
     let mut created = 0u32;
@@ -510,6 +526,7 @@ fn parse_record_single_pass(
                             val[48], val[49], val[50], val[51], val[52], val[53], val[54], val[55],
                         ]);
                     }
+                    dos_attrs |= u32::from_le_bytes([val[56], val[57], val[58], val[59]]);
                 }
             }
             0x80 => {
@@ -559,9 +576,10 @@ fn parse_record_single_pass(
                 }
             }
             0x10 if !is_non_resident => {
-                if let Some((cre, mod_t)) = parse_standard_information_timestamps(payload) {
+                if let Some((cre, mod_t, attrs)) = parse_standard_information(payload) {
                     created = cre;
                     modified = mod_t;
+                    dos_attrs |= attrs;
                 }
             }
             0x20 => {
@@ -569,6 +587,20 @@ fn parse_record_single_pass(
             }
             0xC0 => {
                 has_reparse_point = true;
+                if !is_non_resident && length >= 24 {
+                    let val_offset = u16::from_le_bytes([payload[20], payload[21]]) as usize;
+                    let val_len =
+                        u32::from_le_bytes([payload[16], payload[17], payload[18], payload[19]])
+                            as usize;
+                    if val_len >= 4 && val_offset + 4 <= length {
+                        reparse_tag = Some(u32::from_le_bytes([
+                            payload[val_offset],
+                            payload[val_offset + 1],
+                            payload[val_offset + 2],
+                            payload[val_offset + 3],
+                        ]));
+                    }
+                }
             }
             _ => {}
         }
@@ -594,7 +626,21 @@ fn parse_record_single_pass(
             unnamed_allocated
         });
 
+    let is_symlink = matches!(
+        reparse_tag,
+        Some(IO_REPARSE_TAG_SYMLINK | IO_REPARSE_TAG_MOUNT_POINT)
+    );
+    let is_cloud_reparse =
+        reparse_tag.is_some_and(|tag| (tag & IO_REPARSE_TAG_CLOUD_MASK) == IO_REPARSE_TAG_CLOUD);
+    let is_dataless = crate::fs_utils::is_dataless_windows_attributes(dos_attrs)
+        || (is_cloud_reparse
+            && ((dos_attrs & (FILE_ATTRIBUTE_UNPINNED | FILE_ATTRIBUTE_OFFLINE)) != 0
+                || (unnamed_allocated == 0 && actual_size > 0)));
+
     let mut entry_flags = FLAG_PRESENT;
+    if is_symlink {
+        entry_flags |= FLAG_IS_SYMLINK;
+    }
     if has_attr_list {
         entry_flags |= FLAG_HAS_ATTR_LIST;
     }
@@ -606,6 +652,9 @@ fn parse_record_single_pass(
         entry_flags |= FLAG_IS_DIR;
         0
     } else {
+        if is_dataless {
+            entry_flags |= FLAG_DATALESS;
+        }
         if !size_is_trusted {
             entry_flags |= FLAG_UNTRUSTED_SIZE;
         }
@@ -1158,6 +1207,9 @@ fn process_mft_chunks(
                 );
                 file_node.size = entry.size;
                 file_node.allocated = entry.allocated;
+                if (entry.flags & FLAG_DATALESS) != 0 {
+                    file_node.flags |= FileNode::FLAG_DATALESS;
+                }
                 arena.push(file_node);
                 last_child_map.push(NO_INDEX);
                 connect_child(
@@ -1851,6 +1903,102 @@ mod tests {
         assert_eq!(ext_stats[0].0.as_str(), "txt");
         assert_eq!(ext_stats[0].1, 1500);
         assert_eq!(ext_stats[0].2, 2);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn test_mft_cloud_dataless_and_symlink_flags() -> Result<(), crate::EdirstatError> {
+        let temp_dir = std::env::current_dir()?
+            .join("target")
+            .join("test_mft_dataless_symlink");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir)?;
+        let mft_path = temp_dir.join("$MFT");
+
+        // Record 16: OneDrive cloud placeholder (recall-on-data-access + cloud reparse tag)
+        let mut cloud_rec = build_synthetic_mft_record(false, 5, "onedrive.mp4", None, 50_000, 0);
+        // Set FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS (0x0040_0000) in $FILE_NAME DOS attrs (56 + 24 + 56 = 136)
+        cloud_rec[136..140].copy_from_slice(&0x0040_0000u32.to_le_bytes());
+
+        // Record 17: Symbolic link ($REPARSE_POINT 0xC0 with IO_REPARSE_TAG_SYMLINK)
+        let mut sym_rec = [0u8; MFT_RECORD_SIZE];
+        sym_rec[0..4].copy_from_slice(b"FILE");
+        sym_rec[4..6].copy_from_slice(&48u16.to_le_bytes());
+        sym_rec[6..8].copy_from_slice(&3u16.to_le_bytes());
+        sym_rec[20..22].copy_from_slice(&56u16.to_le_bytes());
+        sym_rec[22..24].copy_from_slice(&1u16.to_le_bytes());
+        let mut pos = 56usize;
+        {
+            let utf16: Vec<u16> = "shortcut.lnk".encode_utf16().collect();
+            let val_len = 66 + utf16.len() * 2;
+            let attr_len = (24 + val_len + 7) & !7;
+            sym_rec[pos..pos + 4].copy_from_slice(&0x30u32.to_le_bytes());
+            sym_rec[pos + 4..pos + 8].copy_from_slice(&(attr_len as u32).to_le_bytes());
+            sym_rec[pos + 16..pos + 20].copy_from_slice(&(val_len as u32).to_le_bytes());
+            sym_rec[pos + 20..pos + 22].copy_from_slice(&24u16.to_le_bytes());
+            let v = pos + 24;
+            sym_rec[v..v + 8].copy_from_slice(&5u64.to_le_bytes());
+            sym_rec[v + 64] = utf16.len() as u8;
+            sym_rec[v + 65] = 1;
+            for (i, ch) in utf16.iter().enumerate() {
+                sym_rec[v + 66 + i * 2..v + 66 + i * 2 + 2].copy_from_slice(&ch.to_le_bytes());
+            }
+            pos += attr_len;
+        }
+        {
+            // Resident $REPARSE_POINT (0xC0) with IO_REPARSE_TAG_SYMLINK (0xA000_000C)
+            let attr_len = 32usize;
+            sym_rec[pos..pos + 4].copy_from_slice(&0xC0u32.to_le_bytes());
+            sym_rec[pos + 4..pos + 8].copy_from_slice(&(attr_len as u32).to_le_bytes());
+            sym_rec[pos + 16..pos + 20].copy_from_slice(&8u32.to_le_bytes());
+            sym_rec[pos + 20..pos + 22].copy_from_slice(&24u16.to_le_bytes());
+            sym_rec[pos + 24..pos + 28].copy_from_slice(&IO_REPARSE_TAG_SYMLINK.to_le_bytes());
+            pos += attr_len;
+        }
+        sym_rec[pos..pos + 4].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        sym_rec[48] = 1;
+        sym_rec[50] = sym_rec[510];
+        sym_rec[51] = sym_rec[511];
+        sym_rec[510] = 1;
+        sym_rec[511] = 0;
+        sym_rec[52] = sym_rec[1022];
+        sym_rec[53] = sym_rec[1023];
+        sym_rec[1022] = 1;
+        sym_rec[1023] = 0;
+
+        let mut raw = vec![0u8; 20 * MFT_RECORD_SIZE];
+        raw[5 * MFT_RECORD_SIZE..6 * MFT_RECORD_SIZE]
+            .copy_from_slice(&build_synthetic_mft_record(true, 5, ".", None, 0, 0));
+        raw[16 * MFT_RECORD_SIZE..17 * MFT_RECORD_SIZE].copy_from_slice(&cloud_rec);
+        raw[17 * MFT_RECORD_SIZE..18 * MFT_RECORD_SIZE].copy_from_slice(&sym_rec);
+        std::fs::write(&mft_path, &raw)?;
+
+        let shared = Arc::new(crate::coordinator::SharedState::new());
+        let (tx, rx) = crossbeam::channel::unbounded();
+        try_scan_mft(&mft_path, &shared.scan_cancel, &tx, &shared.scan_stats)?;
+        drop(tx);
+
+        let mut coordinator = crate::coordinator::Coordinator::new_headless(rx, shared.clone());
+        coordinator.run_coordinator_loop(&mft_path.to_string_lossy());
+
+        let snap = shared.current_snapshot.load();
+        let cloud_node = snap
+            .nodes
+            .iter()
+            .find(|n| snap.string_pool.get(n.name_id) == Some("onedrive.mp4"))
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "cloud missing"))?;
+        assert!(cloud_node.is_dataless());
+        assert!(!cloud_node.is_symlink());
+
+        let sym_node = snap
+            .nodes
+            .iter()
+            .find(|n| snap.string_pool.get(n.name_id) == Some("shortcut.lnk"))
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "sym missing"))?;
+        assert!(sym_node.is_symlink());
+        assert!(!sym_node.is_dataless());
 
         let _ = std::fs::remove_dir_all(&temp_dir);
         Ok(())

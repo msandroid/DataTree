@@ -173,7 +173,7 @@ mod tests {
         assert_eq!(q.glob.as_deref(), Some("iso"));
         assert_eq!(q.max_size, Some(100 * 1024 * 1024 - 1));
         assert_eq!(q.min_allocated, Some(1024 * 1024 * 1024));
-        assert!(q.name.is_empty());
+        assert_eq!(q.name, "");
     }
 
     #[test]

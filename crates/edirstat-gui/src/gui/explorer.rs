@@ -458,24 +458,27 @@ impl QueryCoordinator {
                     std::borrow::Cow::Borrowed(name)
                 };
 
-                let self_matches = if let Some(parsed) = parsed.as_ref() {
-                    parsed.matches_name(&cleaned_name, filter_case_sensitive)
-                        && parsed.matches_sizes(node.size, node.allocated)
-                } else {
-                    regex_matcher.as_ref().map_or_else(
-                        || {
-                            if filter_case_sensitive {
-                                cleaned_name.contains(search_query)
-                            } else {
-                                crate::arena::contains_case_insensitive(
-                                    &cleaned_name,
-                                    &search_query_lower,
-                                )
-                            }
-                        },
-                        |re| re.is_match(&cleaned_name),
-                    )
-                };
+                let self_matches = parsed.as_ref().map_or_else(
+                    || {
+                        regex_matcher.as_ref().map_or_else(
+                            || {
+                                if filter_case_sensitive {
+                                    cleaned_name.contains(search_query)
+                                } else {
+                                    crate::arena::contains_case_insensitive(
+                                        &cleaned_name,
+                                        &search_query_lower,
+                                    )
+                                }
+                            },
+                            |re| re.is_match(&cleaned_name),
+                        )
+                    },
+                    |parsed| {
+                        parsed.matches_name(&cleaned_name, filter_case_sensitive)
+                            && parsed.matches_sizes(node.size, node.allocated)
+                    },
+                );
 
                 if self_matches {
                     self.cached_node_matches.insert(idx);
@@ -924,7 +927,7 @@ impl GuiApp {
 
         let provider = TableProviderWrapper::new(snapshot, self.time_format.clone());
 
-        self.table_state.flatten_tree(&provider);
+        let _ = self.table_state.flatten_tree(&provider);
 
         if self.initial_name_col_width.is_none() {
             let available_w = ui.available_width();

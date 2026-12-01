@@ -1099,7 +1099,7 @@ mod tests {
     #[test]
     fn test_precompute_dir_counts_empty() {
         let counts = precompute_dir_counts(&[]);
-        assert!(counts.is_empty());
+        assert_eq!(counts, Vec::<u32>::new());
     }
 
     #[test]
@@ -1316,14 +1316,7 @@ impl EntryMetadata {
                         .map_or(0, crate::time_utils::system_time_to_unix_timestamp),
                 );
 
-                // On Windows, `DirEntry::metadata()` is populated from `WIN32_FIND_DATAW`,
-                // which never carries volume serial / file index unless opened by handle.
-                // Only directories ever consult `file_id` during traversal.
-                let file_id = if cfg!(windows) && !is_dir {
-                    (0, 0)
-                } else {
-                    crate::file_id::get_file_id(&metadata)
-                };
+                let file_id = crate::file_id::get_entry_file_id(entry, &metadata);
 
                 Some(Self {
                     name,

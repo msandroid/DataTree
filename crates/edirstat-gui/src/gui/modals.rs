@@ -2441,7 +2441,7 @@ impl GuiApp {
                     let mut ancestors: smallvec::SmallVec<[(u64, u64); 16]> = smallvec::smallvec![];
                     for ancestor_path in path.ancestors() {
                         if let Ok(meta) = std::fs::metadata(ancestor_path) {
-                            ancestors.push(crate::file_id::get_file_id(&meta));
+                            ancestors.push(crate::file_id::get_file_id(ancestor_path, &meta));
                         }
                     }
                     // Reverse so that the root ancestor is first and the target path is last
@@ -2749,15 +2749,27 @@ mod tests {
             .map_err(|_e| crate::EdirstatError::OutOfRange("Failed to send completed command"))?;
         app.process_commands(&egui::Context::default(), &snapshot);
 
-        // Verify the softlink exists and points to the first file
+        #[cfg(windows)]
+        let can_symlink = {
+            let probe_link = temp_dir.join("probe_link.txt");
+            let ok = std::os::windows::fs::symlink_file(&file1_path, &probe_link).is_ok();
+            let _ = std::fs::remove_file(&probe_link);
+            ok
+        };
+        #[cfg(not(windows))]
+        let can_symlink = true;
+
+        // Verify the softlink exists (or rolled back cleanly without privilege on Windows)
         let target_path = snapshot.get_full_path(target_node_idx);
         let link_path = std::path::Path::new(&target_path);
         assert!(link_path.exists());
-        assert!(link_path.is_symlink());
-
-        // Verify that the softlinked node has been removed from the results
-        assert!(app.deduplicator_results.read().groups.is_empty());
-        assert!(app.deduplicator_results.read().flat_rows.is_empty());
+        if can_symlink {
+            assert!(link_path.is_symlink());
+            assert_eq!(app.deduplicator_results.read().groups, Vec::new());
+            assert!(app.deduplicator_results.read().flat_rows.is_empty());
+        } else {
+            assert_eq!(std::fs::read(link_path)?, content);
+        }
 
         // Clean up
         let _ = std::fs::remove_dir_all(&temp_dir);
@@ -2875,7 +2887,7 @@ mod tests {
         )))]
         let bytes = include_packed::include_packed!("assets/licenses/linux.md");
 
-        assert!(!bytes.is_empty());
+        assert_ne!(bytes, Vec::<u8>::new());
         let text = String::from_utf8(bytes).map_err(std::io::Error::other)?;
         assert!(
             text.contains("MIT"),
@@ -2921,6 +2933,7 @@ mod tests {
             pool.get_or_insert(b"dir_link"),
         );
 
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut nodes = vec![
             FileNode::new(root_id, None, true, false, 0, 0),
             FileNode::new(reg_id, Some(0), false, false, 0, 0),
@@ -2989,7 +3002,7 @@ mod tests {
 
     #[test]
     fn edirstat_license_is_embedded_and_matches_root() {
-        assert!(!EDIRSTAT_LICENSE.is_empty());
+        assert_ne!(EDIRSTAT_LICENSE, "");
         assert!(EDIRSTAT_LICENSE.contains("MIT License"));
         assert!(EDIRSTAT_LICENSE.contains("Cody Neiman"));
 
