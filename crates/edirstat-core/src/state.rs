@@ -11,6 +11,8 @@ use crate::arena::{FileArenaSnapshot, NodeStorage, StringPool};
 pub const SCAN_ENGINE_NONE: u8 = 0;
 pub const SCAN_ENGINE_MFT: u8 = 1;
 pub const SCAN_ENGINE_WALK: u8 = 2;
+pub const SCAN_ENGINE_USN: u8 = 3;
+pub const SCAN_ENGINE_SSH: u8 = 4;
 
 /// Live counters describing scan progress, shared between the traversal engine
 /// and any frontends displaying them.

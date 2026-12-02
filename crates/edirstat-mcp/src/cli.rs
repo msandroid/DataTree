@@ -13,6 +13,10 @@ use crate::session::Session;
     about = "DataTree MCP server and JSON CLI for AI agents"
 )]
 struct Cli {
+    /// Strict read-only mode: omits delete tools (`plan_delete`, `confirm_delete`) from MCP
+    #[arg(long)]
+    read_only: bool,
+
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -20,7 +24,11 @@ struct Cli {
 #[derive(Subcommand, Debug)]
 enum Command {
     /// Speak MCP over stdin/stdout (default when no subcommand is given)
-    Mcp,
+    Mcp {
+        /// Strict read-only mode: omit `plan_delete` and `confirm_delete` from the MCP tool list
+        #[arg(long)]
+        read_only: bool,
+    },
     /// Scan a directory and print a JSON summary
     Scan {
         path: PathBuf,
@@ -197,6 +205,9 @@ enum Command {
         all: bool,
         #[arg(long)]
         global: bool,
+        /// Configure the installed MCP server in strict read-only mode (`--read-only`)
+        #[arg(long)]
+        read_only: bool,
     },
 }
 
@@ -237,10 +248,16 @@ fn scan_session(path: &Path, same_filesystem: bool) -> Result<Session, ApiError>
 /// Parse argv and run. Returns a process exit code.
 pub fn run() -> anyhow::Result<i32> {
     let cli = Cli::parse();
+    let global_read_only = cli.read_only;
     match cli.command {
-        None | Some(Command::Mcp) => {
+        None => {
             let rt = tokio::runtime::Runtime::new()?;
-            rt.block_on(crate::mcp::serve_stdio())?;
+            rt.block_on(crate::mcp::serve_stdio(global_read_only))?;
+            Ok(0)
+        }
+        Some(Command::Mcp { read_only }) => {
+            let rt = tokio::runtime::Runtime::new()?;
+            rt.block_on(crate::mcp::serve_stdio(global_read_only || read_only))?;
             Ok(0)
         }
         Some(Command::Scan {
@@ -444,6 +461,7 @@ pub fn run() -> anyhow::Result<i32> {
             antigravity,
             all,
             global,
+            read_only,
         }) => {
             let mut targets = Vec::new();
             if all || cursor {
@@ -461,7 +479,7 @@ pub fn run() -> anyhow::Result<i32> {
             if targets.is_empty() {
                 anyhow::bail!("Specify --cursor, --claude, --codex, --antigravity, or --all");
             }
-            let results = install::install(&targets, global)?;
+            let results = install::install(&targets, global, global_read_only || read_only)?;
             println!("{}", serde_json::to_string(&results)?);
             Ok(0)
         }

@@ -8,6 +8,7 @@ pub const PLAN_TTL_SECS: u64 = 600;
 pub const CONFIRM_TRASH: &str = "TRASH";
 pub const CONFIRM_PERMANENT: &str = "DELETE PERMANENTLY";
 pub const PERMANENT_DELETE_ENV: &str = "DATATREE_ALLOW_PERMANENT_DELETE";
+pub const READ_ONLY_ENV: &str = "DATATREE_READ_ONLY";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]

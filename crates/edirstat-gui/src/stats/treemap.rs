@@ -1,8 +1,11 @@
-use eframe::egui::{Color32, Rect, pos2};
+use eframe::egui::{Color32, Rect, TextureHandle, TextureOptions, pos2};
 use fluent_zero::t;
 use smallvec::SmallVec;
 
-use super::{StatComponent, StatContext, StatsChart};
+use super::{
+    StatComponent, StatContext, StatsChart,
+    treemap_worker::{CushionSurface, TreemapJobRequest, TreemapWorker},
+};
 use crate::{
     arena::{FileNode, NO_INDEX, StringPool},
     colors,
@@ -10,11 +13,14 @@ use crate::{
 
 const TRUNCATE_DEPTH: usize = 30000;
 const PIXEL_PRECISION_LIMIT: f32 = 0.2;
+const CUSHION_BASE_HEIGHT: f32 = 0.5;
+const CUSHION_SCALE_FACTOR: f32 = 0.75;
 
 pub struct TreemapBlock {
     pub rect: Rect,
     pub node_idx: u32,
     pub color: Color32,
+    pub surface: CushionSurface,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -24,8 +30,11 @@ pub enum TreemapStyle {
     OffsetVerticalGradient,
     DiagonalGradient,
     Cushion,
+    /// True van Wijk hierarchical parabolic cushion shading rasterized on a background worker.
+    CushionHq,
 }
 
+#[allow(clippy::struct_excessive_bools)]
 pub struct TreemapChart {
     pub cached_blocks: Vec<TreemapBlock>,
     pub last_snapshot_ptr: usize,
@@ -37,6 +46,13 @@ pub struct TreemapChart {
     pub context_menu_target: Option<u32>,
     pub use_allocated: bool,
     cached_use_allocated: bool,
+    last_style: TreemapStyle,
+    last_draw_borders: bool,
+    worker: Option<TreemapWorker>,
+    submitted_generation: u64,
+    applied_generation: u64,
+    cushion_texture: Option<TextureHandle>,
+    texture_rect: Rect,
 }
 
 impl TreemapChart {
@@ -53,6 +69,13 @@ impl TreemapChart {
             context_menu_target: None,
             use_allocated: false,
             cached_use_allocated: false,
+            last_style: TreemapStyle::VerticalGradient,
+            last_draw_borders: false,
+            worker: None,
+            submitted_generation: 0,
+            applied_generation: 0,
+            cushion_texture: None,
+            texture_rect: Rect::NOTHING,
         }
     }
 
@@ -72,6 +95,51 @@ impl TreemapChart {
     }
 }
 
+/// Computes squarified treemap blocks (with van Wijk parabolic cushion surfaces)
+/// synchronously for `rect`. Shared by `--bench-ui` and the background worker.
+#[must_use]
+pub fn compute_blocks_for_rect(
+    snapshot: &crate::arena::FileArenaSnapshot,
+    mut zoom_root: u32,
+    rect: Rect,
+    use_allocated: bool,
+) -> Vec<TreemapBlock> {
+    let mut blocks = Vec::new();
+    if snapshot.nodes.is_empty() || rect.width() < PIXEL_PRECISION_LIMIT || rect.height() < PIXEL_PRECISION_LIMIT {
+        return blocks;
+    }
+
+    if (zoom_root as usize) >= snapshot.nodes.len()
+        || snapshot.nodes[zoom_root as usize].metric(use_allocated) == 0
+        || (zoom_root != 0 && !snapshot.nodes[zoom_root as usize].is_directory())
+    {
+        zoom_root = 0;
+    }
+
+    let config = TreemapConfig {
+        nodes: &snapshot.nodes,
+        string_pool: &snapshot.string_pool,
+        max_depth: 20,
+        use_allocated,
+    };
+
+    build_treemap(
+        &config,
+        zoom_root,
+        rect,
+        0,
+        CushionSurface::default(),
+        CUSHION_BASE_HEIGHT,
+        &mut blocks,
+    );
+
+    if blocks.len() > TRUNCATE_DEPTH {
+        blocks.truncate(TRUNCATE_DEPTH);
+    }
+
+    blocks
+}
+
 impl Default for TreemapChart {
     fn default() -> Self {
         Self::new()
@@ -82,32 +150,16 @@ impl StatsChart for TreemapChart {
     type Output = Vec<TreemapBlock>;
 
     fn compute(&mut self, snapshot: &crate::arena::FileArenaSnapshot) -> Self::Output {
-        let mut blocks = Vec::new();
         if snapshot.nodes.is_empty() {
-            return blocks;
+            return Vec::new();
         }
-
         if (self.zoom_root as usize) >= snapshot.nodes.len()
             || snapshot.nodes[self.zoom_root as usize].metric(self.use_allocated) == 0
             || (self.zoom_root != 0 && !snapshot.nodes[self.zoom_root as usize].is_directory())
         {
             self.zoom_root = 0;
         }
-
-        let config = TreemapConfig {
-            nodes: &snapshot.nodes,
-            string_pool: &snapshot.string_pool,
-            max_depth: 20,
-            use_allocated: self.use_allocated,
-        };
-
-        build_treemap(&config, self.zoom_root, self.last_rect, 0, &mut blocks);
-
-        // Enforce safe memory boundary to protect the GPU staging buffer limits
-        if blocks.len() > TRUNCATE_DEPTH {
-            blocks.truncate(TRUNCATE_DEPTH);
-        }
-        blocks
+        compute_blocks_for_rect(snapshot, self.zoom_root, self.last_rect, self.use_allocated)
     }
 }
 
@@ -162,10 +214,7 @@ impl StatComponent for TreemapChart {
             eframe::egui::Sense::click_and_drag(),
         );
 
-        // --- Layout Cache Check ---
-        // Race-free (the pointer and the snapshot it identifies are the same value).
-        // The rescan path always publishes a fresh `Arc`, so every content change
-        // invalidates this cache.
+        // --- Asynchronous Layout & Cushion Rasterization Worker ---
         let snapshot_ptr = std::sync::Arc::as_ptr(&snapshot.nodes) as usize;
 
         if (self.zoom_root as usize) >= snapshot.nodes.len()
@@ -175,34 +224,59 @@ impl StatComponent for TreemapChart {
             self.zoom_root = 0;
         }
 
-        let needs_rebuild = self.cached_blocks.is_empty()
+        let worker = self.worker.get_or_insert_with(TreemapWorker::spawn);
+        if let Some(done) = worker.take_result()
+            && done.generation >= self.applied_generation
+        {
+            self.applied_generation = done.generation;
+            self.cached_blocks = done.blocks;
+            self.texture_rect = done.rect;
+            if let Some(img) = done.raster {
+                self.cushion_texture = Some(ui.ctx().load_texture(
+                    "treemap_cushion_hq",
+                    img,
+                    TextureOptions::LINEAR,
+                ));
+            } else if done.style != TreemapStyle::CushionHq {
+                self.cushion_texture = None;
+            }
+        }
+
+        let needs_rebuild = (self.cached_blocks.is_empty() && self.submitted_generation == 0)
             || snapshot_ptr != self.last_snapshot_ptr
             || rect != self.last_rect
             || self.zoom_root != self.last_zoom_root
-            || self.use_allocated != self.cached_use_allocated;
+            || self.use_allocated != self.cached_use_allocated
+            || (self.style == TreemapStyle::CushionHq
+                && (self.last_style != TreemapStyle::CushionHq
+                    || self.draw_borders != self.last_draw_borders
+                    || self.cushion_texture.is_none()));
 
         if needs_rebuild {
-            let mut blocks = Vec::new();
-            if !snapshot.nodes.is_empty() {
-                let config = TreemapConfig {
-                    nodes: &snapshot.nodes,
-                    string_pool: &snapshot.string_pool,
-                    max_depth: 20,
-                    use_allocated: self.use_allocated,
-                };
-                build_treemap(&config, self.zoom_root, rect, 0, &mut blocks);
-            }
-
-            // Safety cap to prevent GPU staging buffer overflows on massive directories
-            if blocks.len() > TRUNCATE_DEPTH {
-                blocks.truncate(TRUNCATE_DEPTH);
-            }
-
-            self.cached_blocks = blocks;
             self.last_snapshot_ptr = snapshot_ptr;
             self.last_rect = rect;
             self.last_zoom_root = self.zoom_root;
             self.cached_use_allocated = self.use_allocated;
+            self.last_style = self.style;
+            self.last_draw_borders = self.draw_borders;
+
+            if snapshot.nodes.is_empty() {
+                self.cached_blocks.clear();
+                self.cushion_texture = None;
+            } else {
+                self.submitted_generation = self.submitted_generation.wrapping_add(1);
+                worker.submit(TreemapJobRequest {
+                    generation: self.submitted_generation,
+                    snapshot: std::sync::Arc::new(snapshot.clone()),
+                    snapshot_ptr,
+                    rect,
+                    zoom_root: self.zoom_root,
+                    use_allocated: self.use_allocated,
+                    style: self.style,
+                    draw_borders: self.draw_borders,
+                    egui_ctx: ui.ctx().clone(),
+                });
+            }
         }
 
         let painter = ui.painter_at(rect);
@@ -220,19 +294,30 @@ impl StatComponent for TreemapChart {
             }
         }
 
-        // GPU Batching: Consolidate static blocks into exactly ONE single mesh submission to the GPU
-        let mut combined_mesh = eframe::egui::Mesh::default();
-        for block in &self.cached_blocks {
-            let mut render_rect = block.rect;
-            let mut draw_border = false;
+        // Fast 1-draw-call path for background-rasterized van Wijk cushion texture
+        if self.style == TreemapStyle::CushionHq
+            && let Some(tex) = &self.cushion_texture
+        {
+            painter.image(
+                tex.id(),
+                self.texture_rect,
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        } else {
+            // GPU Batching: Consolidate static blocks into exactly ONE single mesh submission to the GPU
+            let mut combined_mesh = eframe::egui::Mesh::default();
+            for block in &self.cached_blocks {
+                let mut render_rect = block.rect;
+                let mut draw_border = false;
 
-            if self.draw_borders && block.rect.width() > 2.0 && block.rect.height() > 2.0 {
-                draw_border = true;
-                render_rect = block.rect.shrink(1.0);
-            }
+                if self.draw_borders && block.rect.width() > 2.0 && block.rect.height() > 2.0 {
+                    draw_border = true;
+                    render_rect = block.rect.shrink(1.0);
+                }
 
-            if draw_border {
-                let border_color = colors::get_treemap_border_color();
+                if draw_border {
+                    let border_color = colors::get_treemap_border_color();
                 let base_vertex_idx = combined_mesh.vertices.len() as u32;
 
                 combined_mesh.vertices.push(eframe::egui::epaint::Vertex {
@@ -379,7 +464,7 @@ impl StatComponent for TreemapChart {
                         base_vertex_idx + 3,
                     );
                 }
-                TreemapStyle::Cushion => {
+                TreemapStyle::Cushion | TreemapStyle::CushionHq => {
                     let center = pos2(
                         render_rect.width().mul_add(0.4, render_rect.left()),
                         render_rect.height().mul_add(0.4, render_rect.top()),
@@ -435,7 +520,8 @@ impl StatComponent for TreemapChart {
             }
         }
 
-        painter.add(combined_mesh);
+            painter.add(combined_mesh);
+        }
 
         // Empty directory indicator when zoomed into an empty folder
         if self.cached_blocks.is_empty()
@@ -775,6 +861,8 @@ fn recurse_child(
     child_idx: u32,
     child_rect: Rect,
     depth: usize,
+    mut surface: CushionSurface,
+    ridge_height: f32,
     blocks: &mut Vec<TreemapBlock>,
 ) {
     const MIN_PIXEL_DIM: f32 = 12.0;
@@ -782,6 +870,8 @@ fn recurse_child(
     if child_rect.width() < PIXEL_PRECISION_LIMIT || child_rect.height() < PIXEL_PRECISION_LIMIT {
         return; // Discard sub-pixel visual artifacts early
     }
+
+    surface.add_ridge(child_rect, ridge_height);
 
     let child = &config.nodes[child_idx as usize];
 
@@ -802,11 +892,20 @@ fn recurse_child(
             rect: child_rect,
             node_idx: child_idx,
             color,
+            surface,
         });
         return;
     }
 
-    build_treemap(config, child_idx, child_rect, depth + 1, blocks);
+    build_treemap(
+        config,
+        child_idx,
+        child_rect,
+        depth + 1,
+        surface,
+        ridge_height * CUSHION_SCALE_FACTOR,
+        blocks,
+    );
 }
 
 /// Walks up the parent chain of a node to determine if it is a descendant of a target ancestor.
@@ -831,6 +930,8 @@ fn build_treemap(
     node_idx: u32,
     rect: Rect,
     depth: usize,
+    mut surface: CushionSurface,
+    ridge_height: f32,
     blocks: &mut Vec<TreemapBlock>,
 ) {
     const MIN_AVG_CHILD_AREA: f64 = 16.0;
@@ -850,6 +951,10 @@ fn build_treemap(
         return;
     }
 
+    if depth == 0 {
+        surface.add_ridge(rect, ridge_height);
+    }
+
     if !node.is_directory() || depth >= config.max_depth {
         let name = config.string_pool.get(node.name_id).unwrap_or("");
         let color = if node.is_directory() {
@@ -863,6 +968,7 @@ fn build_treemap(
             rect,
             node_idx,
             color,
+            surface,
         });
         return;
     }
@@ -886,6 +992,7 @@ fn build_treemap(
             rect,
             node_idx,
             color,
+            surface,
         });
         return;
     }
@@ -902,6 +1009,7 @@ fn build_treemap(
             rect,
             node_idx,
             color,
+            surface,
         });
         return;
     }
@@ -991,7 +1099,15 @@ fn build_treemap(
                     ),
                 );
 
-                recurse_child(config, child_idx, child_rect, depth, blocks);
+                recurse_child(
+                    config,
+                    child_idx,
+                    child_rect,
+                    depth,
+                    surface,
+                    ridge_height * CUSHION_SCALE_FACTOR,
+                    blocks,
+                );
                 current_y += item_height as f32;
             }
 
@@ -1018,7 +1134,15 @@ fn build_treemap(
                     ),
                 );
 
-                recurse_child(config, child_idx, child_rect, depth, blocks);
+                recurse_child(
+                    config,
+                    child_idx,
+                    child_rect,
+                    depth,
+                    surface,
+                    ridge_height * CUSHION_SCALE_FACTOR,
+                    blocks,
+                );
                 current_x += item_width as f32;
             }
 
@@ -1283,7 +1407,15 @@ mod tests {
         };
         let mut blocks = Vec::new();
         // A stale node_idx into an empty arena must bail out, not panic.
-        build_treemap(&config, 5, Rect::NOTHING, 0, &mut blocks);
+        build_treemap(
+            &config,
+            5,
+            Rect::NOTHING,
+            0,
+            CushionSurface::default(),
+            CUSHION_BASE_HEIGHT,
+            &mut blocks,
+        );
         assert!(blocks.is_empty());
     }
 
@@ -1302,7 +1434,15 @@ mod tests {
         };
         let mut blocks = Vec::new();
         let rect = Rect::from_min_size(eframe::egui::Pos2::ZERO, eframe::egui::vec2(100.0, 100.0));
-        build_treemap(&config, 0, rect, 0, &mut blocks);
+        build_treemap(
+            &config,
+            0,
+            rect,
+            0,
+            CushionSurface::default(),
+            CUSHION_BASE_HEIGHT,
+            &mut blocks,
+        );
         // No valid children reachable → root rendered as a single fallback block.
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0].node_idx, 0);
@@ -1328,7 +1468,15 @@ mod tests {
         };
         let mut blocks = Vec::new();
         let rect = Rect::from_min_size(eframe::egui::Pos2::ZERO, eframe::egui::vec2(100.0, 100.0));
-        build_treemap(&config, 0, rect, 0, &mut blocks);
+        build_treemap(
+            &config,
+            0,
+            rect,
+            0,
+            CushionSurface::default(),
+            CUSHION_BASE_HEIGHT,
+            &mut blocks,
+        );
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0].node_idx, 1);
     }

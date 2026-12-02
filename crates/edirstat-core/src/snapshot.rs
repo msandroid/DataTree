@@ -24,6 +24,47 @@ pub const ZSTD_COMPRESSION_LEVEL: i32 = 3;
 const FLAG_CREATED_EQ_MODIFIED: u8 = 1 << 3;
 const FLAG_MODIFIED_EQ_PARENT: u8 = 1 << 4;
 
+/// Optional OS change-journal checkpoint embedded in `FileHeader::reserved` (32 bytes).
+///
+/// Fully backward-compatible with Snapshot v4: legacy snapshots store `[0; 4]` in
+/// `reserved`, which decodes to `None`.
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct JournalCheckpoint {
+    /// Volume serial number (or lower 64 bits of volume GUID).
+    pub volume_serial: u64,
+    /// Optional upper 64 bits of volume GUID (`0` when only serial is recorded).
+    pub volume_guid_hi: u64,
+    /// NTFS `UsnJournalID` (non-zero when checkpoint is valid).
+    pub usn_journal_id: u64,
+    /// Next USN cursor at the moment the snapshot was captured.
+    pub next_usn: i64,
+}
+
+impl JournalCheckpoint {
+    #[must_use]
+    pub const fn to_reserved(self) -> [u64; 4] {
+        [
+            self.volume_serial,
+            self.volume_guid_hi,
+            self.usn_journal_id,
+            self.next_usn.cast_unsigned(),
+        ]
+    }
+
+    #[must_use]
+    pub const fn from_reserved(reserved: [u64; 4]) -> Option<Self> {
+        if reserved[2] == 0 {
+            return None;
+        }
+        Some(Self {
+            volume_serial: reserved[0],
+            volume_guid_hi: reserved[1],
+            usn_journal_id: reserved[2],
+            next_usn: reserved[3].cast_signed(),
+        })
+    }
+}
+
 #[derive(Debug, Copy, Clone, Pod, Zeroable)]
 #[repr(C, align(8))]
 pub struct FileHeader {
@@ -193,14 +234,26 @@ pub fn save_snapshot_v4(
     Ok(())
 }
 
-/// Serializes the snapshot in the Version 3 format to a file on disk.
+/// Serializes the snapshot in the Version 4 format to a file on disk.
 pub fn save_snapshot_v3(
     nodes: &[FileNode],
     string_pool: &StringPool,
     path: &Path,
     compress: bool,
 ) -> Result<(), crate::EdirstatError> {
-    let bytes = save_snapshot_to_bytes(nodes, string_pool, compress)?;
+    save_snapshot_with_checkpoint(nodes, string_pool, path, compress, None)
+}
+
+/// Saves a v4 snapshot with an optional change-journal checkpoint embedded in
+/// the 32-byte `FileHeader::reserved` area.
+pub fn save_snapshot_with_checkpoint(
+    nodes: &[FileNode],
+    string_pool: &StringPool,
+    path: &Path,
+    compress: bool,
+    checkpoint: Option<JournalCheckpoint>,
+) -> Result<(), crate::EdirstatError> {
+    let bytes = save_snapshot_to_bytes_with_checkpoint(nodes, string_pool, compress, checkpoint)?;
 
     let mut file = File::create(path)?;
     file.write_all(&bytes)?;
@@ -208,12 +261,22 @@ pub fn save_snapshot_v3(
     Ok(())
 }
 
-/// Serializes the snapshot in the Version 3 format to an in-memory buffer.
+/// Serializes the snapshot in the Version 4 format to an in-memory buffer.
 /// If `compress` is enabled, the buffer is wrapped inside a standard Zstandard container.
 pub fn save_snapshot_to_bytes(
     nodes: &[FileNode],
     string_pool: &StringPool,
     compress: bool,
+) -> Result<Vec<u8>, crate::EdirstatError> {
+    save_snapshot_to_bytes_with_checkpoint(nodes, string_pool, compress, None)
+}
+
+/// Serializes the snapshot in the Version 4 format with an optional journal checkpoint.
+pub fn save_snapshot_to_bytes_with_checkpoint(
+    nodes: &[FileNode],
+    string_pool: &StringPool,
+    compress: bool,
+    checkpoint: Option<JournalCheckpoint>,
 ) -> Result<Vec<u8>, crate::EdirstatError> {
     let (arena_string, offsets) = string_pool.export_for_save()?;
 
@@ -359,7 +422,7 @@ pub fn save_snapshot_to_bytes(
         node_count: nodes.len() as u64,
         string_pool_offset: nodes_size as u64,
         string_pool_length: string_pool_length as u64,
-        reserved: [0; 4],
+        reserved: checkpoint.map_or([0; 4], JournalCheckpoint::to_reserved),
     };
 
     // Serialize uncompressed payload into a memory buffer
@@ -396,20 +459,36 @@ pub fn save_snapshot_to_bytes(
 // =============================================================================
 
 pub fn load_snapshot(path: &Path) -> Result<(PersistentArena, StringPool), crate::EdirstatError> {
+    let (arena, pool, _checkpoint) = load_snapshot_with_checkpoint(path)?;
+    Ok((arena, pool))
+}
+
+/// Loads a snapshot file along with any embedded change-journal checkpoint.
+pub fn load_snapshot_with_checkpoint(
+    path: &Path,
+) -> Result<(PersistentArena, StringPool, Option<JournalCheckpoint>), crate::EdirstatError> {
     let mut file = File::open(path)?;
     let mut file_bytes = Vec::new();
     file.read_to_end(&mut file_bytes)?;
 
-    load_snapshot_from_bytes(&file_bytes)
+    load_snapshot_from_bytes_with_checkpoint(&file_bytes)
 }
 
-/// Deserializes a snapshot (Version 2 or Version 3) from an in-memory buffer.
+/// Deserializes a snapshot (Version 2, 3, or 4) from an in-memory buffer.
 ///
 /// Transparently decompresses a standard Zstd container if detected
 /// (magic: 0x28B52FFD).
 pub fn load_snapshot_from_bytes(
     bytes: &[u8],
 ) -> Result<(PersistentArena, StringPool), crate::EdirstatError> {
+    let (arena, pool, _checkpoint) = load_snapshot_from_bytes_with_checkpoint(bytes)?;
+    Ok((arena, pool))
+}
+
+/// Deserializes a snapshot along with any embedded v4 journal checkpoint.
+pub fn load_snapshot_from_bytes_with_checkpoint(
+    bytes: &[u8],
+) -> Result<(PersistentArena, StringPool, Option<JournalCheckpoint>), crate::EdirstatError> {
     let decompressed;
     let mut file_bytes: &[u8] = bytes;
     if file_bytes.len() >= 4 && file_bytes[0..4] == [0x28, 0xB5, 0x2F, 0xFD] {
@@ -839,8 +918,14 @@ pub fn load_snapshot_from_bytes(
         decoded
     };
 
+    let checkpoint = if header.version >= FILE_VERSION_V4 {
+        JournalCheckpoint::from_reserved(header.reserved)
+    } else {
+        None
+    };
+
     let arena = PersistentArena::new(decoded_nodes);
-    Ok((arena, string_pool))
+    Ok((arena, string_pool, checkpoint))
 }
 
 /// Bounds-checked extraction of a length-prefixed column slice. Returns the
@@ -1771,6 +1856,40 @@ mod tests {
         assert_eq!(loaded[3].size, 1024);
         assert_eq!(pool_loaded.get(loaded[3].name_id), Some("standard.txt"));
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_snapshot_v4_journal_checkpoint_roundtrip_and_compat() -> Result<(), crate::EdirstatError>
+    {
+        let mut pool = StringPool::new();
+        let root_id = pool.get_or_insert(b"C:\\");
+        let file_id = pool.get_or_insert(b"data.bin");
+        let mut root = FileNode::new(root_id, None, true, false, 100, 100);
+        root.first_child = 1;
+        root.size = 4096;
+        root.allocated = 4096;
+        root.file_count = 1;
+        let mut file = FileNode::new(file_id, Some(0), false, false, 100, 100);
+        file.size = 4096;
+        file.allocated = 4096;
+        let nodes = vec![root, file];
+
+        let cp = JournalCheckpoint {
+            volume_serial: 0xDEAD_BEEF,
+            volume_guid_hi: 0x0123_4567_89AB_CDEF,
+            usn_journal_id: 0x01DB_0000_0000_0042,
+            next_usn: 9_876_543_210,
+        };
+        let with_cp_bytes = save_snapshot_to_bytes_with_checkpoint(&nodes, &pool, true, Some(cp))?;
+        let (arena1, _pool1, loaded_cp) = load_snapshot_from_bytes_with_checkpoint(&with_cp_bytes)?;
+        assert_eq!(arena1.nodes().len(), 2);
+        assert_eq!(loaded_cp, Some(cp));
+
+        // Legacy v4 snapshot (no checkpoint) decodes cleanly as None.
+        let plain_bytes = save_snapshot_to_bytes(&nodes, &pool, false)?;
+        let (_arena2, _pool2, none_cp) = load_snapshot_from_bytes_with_checkpoint(&plain_bytes)?;
+        assert_eq!(none_cp, None);
         Ok(())
     }
 }

@@ -9,18 +9,20 @@ use std::{
     time::Duration,
 };
 
+use ahash::AHashSet;
 use compact_str::CompactString;
 use crossbeam::{
     channel::Sender,
     deque::{Injector, Worker},
 };
+use edirstat_native::{BulkDirEntry, BulkDirScanner, BulkScanError};
 use parking_lot::{Condvar, Mutex};
 use smallvec::SmallVec;
 
 pub use edirstat_core::{
     file_id::get_file_id,
     state::TraversalStats,
-    state::{SCAN_ENGINE_MFT, SCAN_ENGINE_WALK},
+    state::{SCAN_ENGINE_MFT, SCAN_ENGINE_SSH, SCAN_ENGINE_USN, SCAN_ENGINE_WALK},
 };
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
@@ -31,7 +33,48 @@ pub struct ScanTask {
     pub path: PathBuf,
     pub parent_id: LocalId,
     pub worker_id: u8,
+    pub device_id: u64,
     pub ancestors: SmallVec<[(u64, u64); 16]>,
+}
+
+/// 64-shard concurrent set of file identifiers used to deduplicate hardlinked
+/// files during parallel directory walks without lock contention.
+///
+/// The primary volume uses compact 8-byte `u64` keys (halving hash-table memory
+/// compared to `(u64, u64)` keys); secondary volumes encountered across mount
+/// boundaries lazily spill into a separate `(u64, u64)` shard array.
+const SEEN_FILE_ID_SHARDS: usize = 64;
+
+struct SeenFileIds {
+    primary_device_id: u64,
+    primary_shards: [Mutex<AHashSet<u64>>; SEEN_FILE_ID_SHARDS],
+    secondary_shards: [Mutex<AHashSet<(u64, u64)>>; SEEN_FILE_ID_SHARDS],
+}
+
+impl SeenFileIds {
+    fn new(primary_device_id: u64) -> Self {
+        Self {
+            primary_device_id,
+            primary_shards: std::array::from_fn(|_| Mutex::new(AHashSet::new())),
+            secondary_shards: std::array::from_fn(|_| Mutex::new(AHashSet::new())),
+        }
+    }
+
+    /// Returns `true` if `(device_id, file_id)` was newly inserted, `false` if
+    /// another hardlink to the same underlying file was already accounted for.
+    #[inline]
+    fn insert(&self, device_id: u64, file_id: u64) -> bool {
+        if device_id == self.primary_device_id {
+            let shard_idx = ((file_id ^ (file_id >> 17)) as usize) & (SEEN_FILE_ID_SHARDS - 1);
+            self.primary_shards[shard_idx].lock().insert(file_id)
+        } else {
+            let shard_idx =
+                ((file_id ^ (file_id >> 17) ^ device_id) as usize) & (SEEN_FILE_ID_SHARDS - 1);
+            self.secondary_shards[shard_idx]
+                .lock()
+                .insert((device_id, file_id))
+        }
+    }
 }
 
 /// Pre-built snapshot produced directly by a bulk engine (such as the NTFS MFT
@@ -75,6 +118,8 @@ pub enum ScanEvent {
 pub struct TraversalEngine {
     num_threads: usize,
     stats: TraversalStats,
+    allow_mft: bool,
+    journal_cache_dir: Option<PathBuf>,
 }
 
 impl Default for TraversalEngine {
@@ -94,7 +139,27 @@ impl TraversalEngine {
         let num_threads = cores.clamp(4, 8);
         #[cfg(not(target_os = "windows"))]
         let num_threads = cores;
-        Self { num_threads, stats }
+        Self {
+            num_threads,
+            stats,
+            allow_mft: true,
+            journal_cache_dir: super::journal::default_journal_cache_dir_if_enabled(),
+        }
+    }
+
+    /// Controls whether raw NTFS MFT scanning is attempted before falling back
+    /// to parallel directory walk (used by `--no-mft` benchmarks/diagnostics).
+    #[must_use]
+    pub const fn with_allow_mft(mut self, allow_mft: bool) -> Self {
+        self.allow_mft = allow_mft;
+        self
+    }
+
+    /// Configures an explicit USN journal cache directory for incremental rescans.
+    #[must_use]
+    pub fn with_journal_cache_dir(mut self, dir: Option<PathBuf>) -> Self {
+        self.journal_cache_dir = dir;
+        self
     }
 
     #[must_use]
@@ -116,8 +181,29 @@ impl TraversalEngine {
     ) -> Result<thread::JoinHandle<()>, crate::EdirstatError> {
         let num_threads = self.num_threads;
         let stats = self.stats.clone();
+        let allow_mft = self.allow_mft;
+        let journal_cache_dir = self.journal_cache_dir.clone();
 
         let handle = thread::spawn(move || {
+            // Remote O(depth) streaming scan over system `ssh` when root is `ssh://[user@]host[:port]/path`
+            if let Some(ssh_target) = root_path
+                .to_str()
+                .and_then(super::ssh::SshTarget::parse)
+            {
+                if super::ssh::scan_remote_ssh(
+                    &ssh_target,
+                    same_filesystem,
+                    &scan_cancel,
+                    &event_tx,
+                    &stats,
+                )
+                .is_ok()
+                {
+                    stats.scan_engine.store(SCAN_ENGINE_SSH, Ordering::SeqCst);
+                }
+                return;
+            }
+
             // Run MFT parser directly if target is a file named "$MFT" (case-insensitive)
             let is_mft_file = root_path
                 .file_name()
@@ -137,11 +223,30 @@ impl TraversalEngine {
                 }
             }
 
+            // Attempt NTFS USN Journal incremental update when cache is enabled and valid.
+            if let Some(ref cache_dir) = journal_cache_dir {
+                match super::journal::try_incremental_usn_scan(
+                    &root_path,
+                    cache_dir,
+                    &scan_cancel,
+                    &event_tx,
+                    &stats,
+                ) {
+                    Ok(()) => {
+                        stats.scan_engine.store(SCAN_ENGINE_USN, Ordering::SeqCst);
+                        return;
+                    }
+                    Err(_) => {
+                        stats.reset();
+                    }
+                }
+            }
+
             // Attempt raw MFT parsing on Windows directly (opening `\\.\X:` fails in microseconds
             // without admin rights, avoiding an expensive `sysinfo::Disks` refresh on every scan;
             // the NTFS signature is verified from the boot sector inside `try_scan_mft`).
             #[cfg(target_os = "windows")]
-            {
+            if allow_mft {
                 match super::mft::try_scan_mft(&root_path, &scan_cancel, &event_tx, &stats) {
                     Ok(()) => {
                         stats.scan_engine.store(SCAN_ENGINE_MFT, Ordering::SeqCst);
@@ -155,7 +260,7 @@ impl TraversalEngine {
 
             // Attempt raw MFT parsing on Linux only if partition is detected as NTFS
             #[cfg(target_os = "linux")]
-            {
+            if allow_mft {
                 if super::mft::is_ntfs(&root_path) {
                     match super::mft::try_scan_mft(&root_path, &scan_cancel, &event_tx, &stats) {
                         Ok(()) => {
@@ -168,6 +273,8 @@ impl TraversalEngine {
                     }
                 }
             }
+            #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+            let _ = allow_mft;
 
             stats.scan_engine.store(SCAN_ENGINE_WALK, Ordering::SeqCst);
 
@@ -180,6 +287,9 @@ impl TraversalEngine {
             let root_file_id = root_metadata
                 .as_ref()
                 .map_or(root_id, |m| get_file_id(&root_path, m));
+            let root_device_id = root_metadata
+                .as_ref()
+                .map_or(root_file_id.0, |m| get_device_id(&root_path, m));
             let (expected_device_id, allowed_secondary_device_id) = if same_filesystem {
                 (
                     root_metadata
@@ -201,6 +311,7 @@ impl TraversalEngine {
                 path: root_path,
                 parent_id: LocalId(0),
                 worker_id: 0,
+                device_id: root_device_id,
                 ancestors: initial_ancestors,
             };
             injector.push(initial_task);
@@ -216,6 +327,7 @@ impl TraversalEngine {
             }
 
             let stealers = Arc::new(stealers);
+            let seen_file_ids = Arc::new(SeenFileIds::new(root_device_id));
             // In-flight task count: number of tasks currently queued in `injector`
             // or any `local_worker`, plus tasks currently owned by an active worker
             // (which may expand into its thread-private stack before decrementing).
@@ -232,6 +344,7 @@ impl TraversalEngine {
             for (worker_idx, local_worker) in workers.into_iter().enumerate() {
                 let stealers = stealers.clone();
                 let injector = injector.clone();
+                let seen_file_ids = seen_file_ids.clone();
                 let in_flight_tasks = in_flight_tasks.clone();
                 let done = done.clone();
                 let idle_workers = idle_workers.clone();
@@ -253,6 +366,7 @@ impl TraversalEngine {
                         &wake_cvar,
                         expected_device_id,
                         allowed_secondary_device_id,
+                        &seen_file_ids,
                     );
 
                     let num_stealers = stealers.len();
@@ -371,6 +485,9 @@ impl TraversalEngine {
             for handle in thread_handles {
                 let _ = handle.join();
             }
+            // Explicitly release hardlink deduplication tables before the
+            // coordinator runs its final aggregation sweep.
+            drop(seen_file_ids);
         });
 
         Ok(handle)
@@ -387,6 +504,7 @@ struct WorkerContext<'a> {
     local_id_counter: u32,
     event_buffer: Vec<ScanEvent>,
     private_stack: Vec<ScanTask>,
+    bulk_scanner: BulkDirScanner,
     local_files: usize,
     local_dirs: usize,
     local_bytes: usize,
@@ -399,6 +517,7 @@ struct WorkerContext<'a> {
     wake_cvar: &'a Condvar,
     expected_device_id: Option<u64>,
     allowed_secondary_device_id: Option<u64>,
+    seen_file_ids: &'a SeenFileIds,
 }
 
 impl<'a> WorkerContext<'a> {
@@ -414,12 +533,14 @@ impl<'a> WorkerContext<'a> {
         wake_cvar: &'a Condvar,
         expected_device_id: Option<u64>,
         allowed_secondary_device_id: Option<u64>,
+        seen_file_ids: &'a SeenFileIds,
     ) -> Self {
         Self {
             worker_id,
             local_id_counter: 1, // Root is 0, workers start generating local child IDs
             event_buffer: Vec::with_capacity(WALK_INITIAL_BATCH_CAP),
             private_stack: Vec::with_capacity(64),
+            bulk_scanner: BulkDirScanner::new(),
             local_files: 0,
             local_dirs: 0,
             local_bytes: 0,
@@ -432,6 +553,7 @@ impl<'a> WorkerContext<'a> {
             wake_cvar,
             expected_device_id,
             allowed_secondary_device_id,
+            seen_file_ids,
         }
     }
 
@@ -542,7 +664,46 @@ fn scan_directory(task: &ScanTask, ctx: &mut WorkerContext<'_>) {
     let dir_path = &task.path;
     let parent_local_id = task.parent_id;
 
-    // Try reading directory entries (single syscall on error path)
+    let mut subdirs: SmallVec<[ScanTask; 8]> = SmallVec::new();
+
+    // Fast path: OS-native bulk directory enumeration (Windows NtQueryDirectoryFileEx
+    // with 64 KiB thread-local buffer, delivering size + real AllocationSize + 64-bit FileId
+    // in a single kernel batch). Falls back seamlessly to `std::fs::read_dir` on unsupported
+    // filesystems or non-Windows targets.
+    if BulkDirScanner::is_native_supported() {
+        let mut bulk_entries: SmallVec<[BulkDirEntry; 64]> = SmallVec::new();
+        match ctx
+            .bulk_scanner
+            .read_dir_bulk(dir_path, |entry| bulk_entries.push(entry))
+        {
+            Ok(()) => {
+                record_dir_scanned(ctx);
+                for (entry_idx, entry) in bulk_entries.into_iter().enumerate() {
+                    if entry_idx % 256 == 0 && ctx.scan_cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    process_bulk_entry(task, entry, ctx, &mut subdirs);
+                }
+                dispatch_subdirs(subdirs, ctx);
+                return;
+            }
+            Err(BulkScanError::PermissionDenied) => {
+                ctx.emit_event(ScanEvent::PermissionDenied {
+                    worker_id: task.worker_id,
+                    local_id: parent_local_id,
+                });
+                return;
+            }
+            Err(BulkScanError::Unsupported) => {
+                // Fall through to portable `std::fs::read_dir` path below.
+            }
+            Err(BulkScanError::IoError) => {
+                return;
+            }
+        }
+    }
+
+    // Portable fallback: standard directory reader
     let entries = match fs::read_dir(dir_path) {
         Ok(entries) => entries,
         Err(e) => {
@@ -556,15 +717,7 @@ fn scan_directory(task: &ScanTask, ctx: &mut WorkerContext<'_>) {
         }
     };
 
-    ctx.local_dirs += 1;
-    if ctx.local_dirs >= LOCAL_DIRS_STAT_FLUSH {
-        ctx.stats
-            .dirs_scanned
-            .fetch_add(ctx.local_dirs, Ordering::Relaxed);
-        ctx.local_dirs = 0;
-    }
-
-    let mut subdirs: SmallVec<[ScanTask; 8]> = SmallVec::new();
+    record_dir_scanned(ctx);
 
     for (entry_idx, entry_res) in entries.enumerate() {
         if entry_idx % 256 == 0 && ctx.scan_cancel.load(Ordering::Relaxed) {
@@ -627,43 +780,212 @@ fn scan_directory(task: &ScanTask, ctx: &mut WorkerContext<'_>) {
                 task.ancestors.clone()
             };
 
+            let child_device_id = if meta.file_id.0 != 0 {
+                meta.file_id.0
+            } else {
+                task.device_id
+            };
+
             subdirs.push(ScanTask {
                 path: entry.path(),
                 parent_id: child_local_id,
                 worker_id: ctx.worker_id,
+                device_id: child_device_id,
                 ancestors: new_ancestors,
             });
         } else {
-            // It's a file
-            ctx.local_files += 1;
-            ctx.local_bytes += meta.len as usize;
-            if ctx.local_files >= LOCAL_FILES_STAT_FLUSH {
-                ctx.stats
-                    .files_scanned
-                    .fetch_add(ctx.local_files, Ordering::Relaxed);
-                ctx.stats
-                    .bytes_scanned
-                    .fetch_add(ctx.local_bytes, Ordering::Relaxed);
-                ctx.local_files = 0;
-                ctx.local_bytes = 0;
-            }
+            // Deduplicate hardlinks when a valid (device, inode) identifier is available.
+            let (size, allocated) = if !meta.is_symlink
+                && meta.file_id.1 != 0
+                && (meta.len > 0 || meta.allocated > 0)
+                && !ctx.seen_file_ids.insert(meta.file_id.0, meta.file_id.1)
+            {
+                (0, 0)
+            } else {
+                (meta.len, meta.allocated)
+            };
 
-            ctx.emit_event(ScanEvent::FileDiscovered {
-                parent_worker_id: task.worker_id,
-                local_parent_id: parent_local_id,
-                name: meta.name,
-                size: meta.len,
-                allocated: meta.allocated,
-                is_symlink: meta.is_symlink,
-                is_dataless: meta.is_dataless,
-                is_special: meta.is_special,
-                modified_timestamp: meta.modified_timestamp,
-                created_timestamp: meta.created_timestamp,
-                no_permission: meta.no_permission,
-            });
+            record_file_discovered(
+                ctx,
+                task.worker_id,
+                parent_local_id,
+                meta.name,
+                size,
+                allocated,
+                meta.is_symlink,
+                meta.is_dataless,
+                meta.is_special,
+                meta.modified_timestamp,
+                meta.created_timestamp,
+                meta.no_permission,
+            );
         }
     }
 
+    dispatch_subdirs(subdirs, ctx);
+}
+
+#[inline]
+fn record_dir_scanned(ctx: &mut WorkerContext<'_>) {
+    ctx.local_dirs += 1;
+    if ctx.local_dirs >= LOCAL_DIRS_STAT_FLUSH {
+        ctx.stats
+            .dirs_scanned
+            .fetch_add(ctx.local_dirs, Ordering::Relaxed);
+        ctx.local_dirs = 0;
+    }
+}
+
+#[inline]
+#[expect(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
+fn record_file_discovered(
+    ctx: &mut WorkerContext<'_>,
+    parent_worker_id: u8,
+    local_parent_id: LocalId,
+    name: CompactString,
+    size: u64,
+    allocated: u64,
+    is_symlink: bool,
+    is_dataless: bool,
+    is_special: bool,
+    modified_timestamp: u32,
+    created_timestamp: u32,
+    no_permission: bool,
+) {
+    ctx.local_files += 1;
+    ctx.local_bytes += size as usize;
+    if ctx.local_files >= LOCAL_FILES_STAT_FLUSH {
+        ctx.stats
+            .files_scanned
+            .fetch_add(ctx.local_files, Ordering::Relaxed);
+        ctx.stats
+            .bytes_scanned
+            .fetch_add(ctx.local_bytes, Ordering::Relaxed);
+        ctx.local_files = 0;
+        ctx.local_bytes = 0;
+    }
+
+    ctx.emit_event(ScanEvent::FileDiscovered {
+        parent_worker_id,
+        local_parent_id,
+        name,
+        size,
+        allocated,
+        is_symlink,
+        is_dataless,
+        is_special,
+        modified_timestamp,
+        created_timestamp,
+        no_permission,
+    });
+}
+
+fn process_bulk_entry(
+    task: &ScanTask,
+    entry: BulkDirEntry,
+    ctx: &mut WorkerContext<'_>,
+    subdirs: &mut SmallVec<[ScanTask; 8]>,
+) {
+    let parent_local_id = task.parent_id;
+    if entry.is_dir {
+        let child_path = task.path.join(entry.name.as_str());
+
+        // Only query the OS volume serial when crossing a directory reparse point
+        // (e.g., mounted volume or non-symlink reparse folder); normal subdirectories
+        // stay on the parent's volume with zero extra syscalls.
+        let (child_device_id, dir_file_id) = if entry.is_reparse_point {
+            let resolved = fs::metadata(&child_path)
+                .map_or((task.device_id, entry.file_id), |m| {
+                    get_file_id(&child_path, &m)
+                });
+            (
+                if resolved.0 != 0 {
+                    resolved.0
+                } else {
+                    task.device_id
+                },
+                resolved,
+            )
+        } else {
+            (task.device_id, (task.device_id, entry.file_id))
+        };
+
+        if ctx.expected_device_id.is_some()
+            && is_device_boundary_crossed(
+                ctx.expected_device_id,
+                ctx.allowed_secondary_device_id,
+                child_device_id,
+            )
+        {
+            return;
+        }
+
+        if dir_file_id.1 != 0 && task.ancestors.contains(&dir_file_id) {
+            return;
+        }
+
+        let child_local_id = ctx.next_local_id();
+        ctx.emit_event(ScanEvent::DirDiscovered {
+            parent_worker_id: task.worker_id,
+            child_worker_id: ctx.worker_id,
+            local_parent_id: parent_local_id,
+            local_child_id: child_local_id,
+            name: entry.name,
+            modified_timestamp: entry.modified_unix,
+            created_timestamp: entry.created_unix,
+            no_permission: false,
+        });
+
+        let new_ancestors = if entry.is_reparse_point && dir_file_id.1 != 0 {
+            let mut a = task.ancestors.clone();
+            a.push(dir_file_id);
+            a
+        } else if task.ancestors.is_empty() {
+            SmallVec::new()
+        } else {
+            task.ancestors.clone()
+        };
+
+        subdirs.push(ScanTask {
+            path: child_path,
+            parent_id: child_local_id,
+            worker_id: ctx.worker_id,
+            device_id: child_device_id,
+            ancestors: new_ancestors,
+        });
+    } else {
+        // Deduplicate hardlinks via 64-bit FileId while keeping every path
+        // visible in the tree (subsequent links contribute 0 bytes to totals).
+        // Skip tracking when the OS already confirms a single link (`nlink == 1`).
+        let (size, allocated) = if !entry.is_symlink
+            && entry.nlink != 1
+            && entry.file_id != 0
+            && (entry.size > 0 || entry.allocated > 0)
+            && !ctx.seen_file_ids.insert(task.device_id, entry.file_id)
+        {
+            (0, 0)
+        } else {
+            (entry.size, entry.allocated)
+        };
+
+        record_file_discovered(
+            ctx,
+            task.worker_id,
+            parent_local_id,
+            entry.name,
+            size,
+            allocated,
+            entry.is_symlink,
+            entry.is_dataless,
+            entry.is_special,
+            entry.modified_unix,
+            entry.created_unix,
+            false,
+        );
+    }
+}
+
+fn dispatch_subdirs(mut subdirs: SmallVec<[ScanTask; 8]>, ctx: &mut WorkerContext<'_>) {
     // Dispatch discovered subdirectories:
     // - 0 subdirs (leaf): zero flushes, zero queue/atomic overhead.
     // - 1 subdir (chain): stay on private stack (zero flushes, zero stealing races).
@@ -1456,6 +1778,8 @@ mod tests {
             let engine = TraversalEngine {
                 num_threads: 32,
                 stats: shared_state.scan_stats.clone(),
+                allow_mft: false,
+                journal_cache_dir: None,
             };
             let (tx, rx) = crossbeam::channel::unbounded();
             let handle = engine.start_traversal(
@@ -1513,6 +1837,8 @@ mod tests {
             let engine = TraversalEngine {
                 num_threads: 32,
                 stats: shared_state.scan_stats.clone(),
+                allow_mft: false,
+                journal_cache_dir: None,
             };
             let (tx, rx) = crossbeam::channel::unbounded();
             let handle = engine.start_traversal(
@@ -1676,5 +2002,80 @@ mod tests {
 
         // Third filesystem (e.g. external volume or disk image) -> boundary crossed
         assert!(is_device_boundary_crossed(root_dev, data_dev, 300));
+    }
+
+    #[test]
+    fn test_walk_deduplicates_hardlinked_file_sizes() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let root = std::env::temp_dir().join(format!(
+            "datatree_hardlink_walk_{}_{nonce}",
+            std::process::id()
+        ));
+        let sub = root.join("nested");
+        assert!(fs::create_dir_all(&sub).is_ok());
+
+        let file_a = root.join("orig.bin");
+        let file_b = sub.join("link.bin");
+        let payload = vec![0x5Au8; 16 * 1024];
+        assert!(fs::write(&file_a, &payload).is_ok());
+        assert!(fs::hard_link(&file_a, &file_b).is_ok());
+
+        let (tx, rx) = crossbeam::channel::unbounded();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stats = TraversalStats::default();
+        let engine = TraversalEngine::new(stats).with_allow_mft(false);
+        let handle = engine.start_traversal(root.clone(), true, cancel, tx);
+        assert!(handle.is_ok());
+        if let Ok(h) = handle {
+            assert!(h.join().is_ok());
+        }
+
+        let mut total_size = 0u64;
+        let mut total_alloc = 0u64;
+        let mut file_names = Vec::new();
+        while let Ok(batch) = rx.try_recv() {
+            for ev in batch {
+                if let ScanEvent::FileDiscovered {
+                    name,
+                    size,
+                    allocated,
+                    ..
+                } = ev
+                {
+                    total_size += size;
+                    total_alloc += allocated;
+                    file_names.push(name);
+                }
+            }
+        }
+
+        assert_eq!(file_names.len(), 2, "Both hardlink paths remain visible");
+        assert_eq!(
+            total_size,
+            16 * 1024,
+            "Hardlinked file must be counted once in logical size"
+        );
+        assert!(
+            (16 * 1024..32 * 1024).contains(&total_alloc),
+            "Hardlinked file must be counted once in allocated size (got {total_alloc})"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn seen_file_ids_primary_u64_and_secondary_volume_isolation() {
+        let seen = SeenFileIds::new(42);
+        // Primary volume uses compact 8-byte u64 shards.
+        assert!(seen.insert(42, 1001));
+        assert!(!seen.insert(42, 1001));
+        assert!(seen.insert(42, 1002));
+
+        // Same file_id on a different volume must not collide with primary volume.
+        assert!(seen.insert(99, 1001));
+        assert!(!seen.insert(99, 1001));
+        assert!(seen.insert(100, 1001));
     }
 }

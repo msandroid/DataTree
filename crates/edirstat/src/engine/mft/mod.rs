@@ -1,3 +1,9 @@
+pub mod boot;
+pub mod fixup;
+pub mod runs;
+#[cfg(test)]
+mod virtual_ntfs;
+
 use std::{
     collections::HashMap,
     fs::{File, OpenOptions},
@@ -14,13 +20,18 @@ use crossbeam::channel::{Sender, bounded};
 use rayon::prelude::*;
 use smallvec::SmallVec;
 
+use self::{
+    boot::parse_boot_sector,
+    fixup::apply_fixup,
+    runs::{parse_attribute_list_entries, parse_mft0_data_runs},
+};
 use super::traversal::{DirectScanSnapshot, ScanEvent, TraversalStats};
 use crate::{
     arena::{FastStringPoolBuilder, FileArenaSnapshot, FileNode, NO_INDEX, NodeStorage},
     time_utils::nt_time_to_unix,
 };
 
-const MFT_RECORD_SIZE: usize = 1024;
+pub(crate) const MFT_RECORD_SIZE: usize = 1024;
 const CHUNK_SIZE: usize = 4 * 1024 * 1024; // 4MB Reusable Staging Buffer (4096 records/chunk)
 const MAX_PIPELINE_BUFFERS: usize = 16; // Up to 64MB in flight for full multi-core overlap
 
@@ -97,12 +108,6 @@ impl MftEntry {
 struct TraversalFrame {
     record_id: u64,
     parent_arena_idx: u32,
-}
-
-#[derive(Clone)]
-struct DataRun {
-    length_clusters: u64,
-    lcn: Option<i64>, // None means sparse
 }
 
 #[derive(Clone)]
@@ -225,156 +230,14 @@ fn resolve_entry_name<'a>(entry: &MftEntry, name_chunks: &'a [String]) -> Option
     chunk.get(start..end)
 }
 
-/// Applies the NTFS Sector Update Sequence Array (USA) fixup in-place to guarantee sector integrity.
-#[inline]
-fn apply_fixup(buffer: &mut [u8]) -> bool {
-    if buffer.len() < 24 {
-        return false;
-    }
-    if &buffer[0..4] != b"FILE" && &buffer[0..4] != b"INDX" {
-        return false;
-    }
-    let update_seq_offset = u16::from_le_bytes([buffer[4], buffer[5]]) as usize;
-    let update_seq_count = u16::from_le_bytes([buffer[6], buffer[7]]) as usize;
-
-    // Hardened bounds checks to prevent overflows and out-of-bounds indexing
-    if update_seq_count == 0 || update_seq_offset + 2 > buffer.len() {
-        return false;
-    }
-    if update_seq_offset + update_seq_count * 2 > buffer.len() {
-        return false;
-    }
-
-    let usn = [buffer[update_seq_offset], buffer[update_seq_offset + 1]];
-    let mut array_pos = update_seq_offset + 2;
-    let mut sector_pos = 512 - 2;
-
-    for _ in 1..update_seq_count {
-        if sector_pos + 2 > buffer.len() || array_pos + 2 > buffer.len() {
-            return false;
-        }
-        if [buffer[sector_pos], buffer[sector_pos + 1]] != usn {
-            return false;
-        }
-        buffer[sector_pos] = buffer[array_pos];
-        buffer[sector_pos + 1] = buffer[array_pos + 1];
-        array_pos += 2;
-        sector_pos += 512;
-    }
-    true
-}
-
-/// Decodes non-resident data runs mapping the sequential cluster layout.
-fn decode_data_runs(mut data_runs_bytes: &[u8]) -> Vec<DataRun> {
-    let mut runs = Vec::new();
-    let mut previous_lcn = 0i64;
-
-    while !data_runs_bytes.is_empty() {
-        let header = data_runs_bytes[0];
-        if header == 0 {
-            break;
-        }
-        data_runs_bytes = &data_runs_bytes[1..];
-
-        let len_bytes_count = (header & 0x0F) as usize;
-        let offset_bytes_count = ((header & 0xF0) >> 4) as usize;
-
-        // Hardening against integer-overflow on stack allocation sizes
-        if len_bytes_count > 8 || offset_bytes_count > 8 {
-            break;
-        }
-        if len_bytes_count == 0 && offset_bytes_count == 0 {
-            break; // Avoid infinite loops on malformed run headers
-        }
-
-        if data_runs_bytes.len() < len_bytes_count + offset_bytes_count {
-            break;
-        }
-
-        let mut len_buf = [0u8; 8];
-        if let Some(slice) = data_runs_bytes.get(..len_bytes_count) {
-            len_buf[..len_bytes_count].copy_from_slice(slice);
-        } else {
-            break;
-        }
-        let length_clusters = u64::from_le_bytes(len_buf);
-        data_runs_bytes = &data_runs_bytes[len_bytes_count..];
-
-        let lcn = if offset_bytes_count > 0 {
-            let mut off_buf = [0u8; 8];
-            if let Some(slice) = data_runs_bytes.get(..offset_bytes_count) {
-                off_buf[..offset_bytes_count].copy_from_slice(slice);
-            } else {
-                break;
-            }
-            let mut offset = i64::from_le_bytes(off_buf);
-            let unused_bits = (8 - offset_bytes_count) * 8;
-            offset = (offset << unused_bits) >> unused_bits;
-            data_runs_bytes = &data_runs_bytes[offset_bytes_count..];
-
-            let current_lcn = previous_lcn.wrapping_add(offset);
-            previous_lcn = current_lcn;
-            Some(current_lcn)
-        } else {
-            None
-        };
-
-        runs.push(DataRun {
-            length_clusters,
-            lcn,
-        });
-    }
-    runs
-}
-
-/// Extracts the non-resident `$DATA` runs and logical length from `$MFT` Record 0.
-fn parse_mft0_data_runs(record_data: &[u8]) -> (Vec<DataRun>, u64) {
-    if record_data.len() < 24 {
-        return (Vec::new(), 0);
-    }
-    let mut offset = u16::from_le_bytes([record_data[20], record_data[21]]) as usize;
-    while offset + 8 <= record_data.len() {
-        let ty = u32::from_le_bytes([
-            record_data[offset],
-            record_data[offset + 1],
-            record_data[offset + 2],
-            record_data[offset + 3],
-        ]);
-        if ty == 0xFFFF_FFFF {
-            break;
-        }
-        let length = u32::from_le_bytes([
-            record_data[offset + 4],
-            record_data[offset + 5],
-            record_data[offset + 6],
-            record_data[offset + 7],
-        ]) as usize;
-        if length < 16 || offset + length > record_data.len() {
-            break;
-        }
-
-        let is_non_resident = record_data[offset + 8] != 0;
-        if ty == 0x80 && is_non_resident && length >= 56 {
-            let payload = &record_data[offset..offset + length];
-            let data_runs_offset = u16::from_le_bytes([payload[32], payload[33]]) as usize;
-            if data_runs_offset < payload.len() {
-                let value_length = u64::from_le_bytes([
-                    payload[48],
-                    payload[49],
-                    payload[50],
-                    payload[51],
-                    payload[52],
-                    payload[53],
-                    payload[54],
-                    payload[55],
-                ]);
-                let runs = decode_data_runs(&payload[data_runs_offset..]);
-                return (runs, value_length);
-            }
-        }
-        offset += length;
-    }
-    (Vec::new(), 0)
+/// Fuzzing / verification entry point exercising USA fixup + single-pass record parsing.
+pub fn fuzz_parse_record(raw: &[u8]) {
+    let mut copy = raw.to_vec();
+    let _ = apply_fixup(&mut copy);
+    let mut name_buf = String::new();
+    let mut links = Vec::new();
+    let _ = parse_record_single_pass(&copy, 16, 0, false, 0, &mut name_buf, &mut links);
+    let _ = parse_record_single_pass(&copy, 16, 0, true, 0, &mut name_buf, &mut links);
 }
 
 /// Extracts standard info timestamps (`created`, `modified`) and DOS file
@@ -446,6 +309,7 @@ fn parse_record_single_pass(
     let mut unnamed_allocated = 0u64;
     let mut named_allocated = 0u64;
     let mut has_attr_list = false;
+    let mut attr_list_has_external_data = false;
     let mut has_reparse_point = false;
     let mut reparse_tag: Option<u32> = None;
     let mut dos_attrs = 0u32;
@@ -453,7 +317,10 @@ fn parse_record_single_pass(
     let mut modified = 0u32;
     let mut created = 0u32;
 
-    while offset + 8 <= record_buffer.len() {
+    while offset
+        .checked_add(8)
+        .is_some_and(|end| end <= record_buffer.len())
+    {
         let ty = u32::from_le_bytes([
             record_buffer[offset],
             record_buffer[offset + 1],
@@ -470,12 +337,15 @@ fn parse_record_single_pass(
             record_buffer[offset + 7],
         ]) as usize;
 
-        if length < 16 || offset + length > record_buffer.len() {
+        let Some(attr_end) = offset.checked_add(length) else {
+            break;
+        };
+        if length < 16 || attr_end > record_buffer.len() {
             break;
         }
 
         let is_non_resident = record_buffer[offset + 8] != 0;
-        let payload = &record_buffer[offset..offset + length];
+        let payload = &record_buffer[offset..attr_end];
 
         match ty {
             0x30 if !is_non_resident && length >= 24 => {
@@ -484,8 +354,11 @@ fn parse_record_single_pass(
                     u32::from_le_bytes([payload[16], payload[17], payload[18], payload[19]])
                         as usize;
 
-                if val_offset + val_len <= length && val_len >= 66 {
-                    let val = &payload[val_offset..val_offset + val_len];
+                if let Some(val_end) = val_offset.checked_add(val_len)
+                    && val_end <= length
+                    && val_len >= 66
+                {
+                    let val = &payload[val_offset..val_end];
                     let parent_ref = u64::from_le_bytes([
                         val[0], val[1], val[2], val[3], val[4], val[5], val[6], val[7],
                     ]) & 0x0000_ffff_ffff_ffff;
@@ -584,6 +457,30 @@ fn parse_record_single_pass(
             }
             0x20 => {
                 has_attr_list = true;
+                if is_non_resident {
+                    // Non-resident `$ATTRIBUTE_LIST`: extension extents live on external clusters,
+                    // so treat unnamed `$DATA` as potentially split across extension records.
+                    attr_list_has_external_data = true;
+                } else if length >= 24 {
+                    let val_offset = u16::from_le_bytes([payload[20], payload[21]]) as usize;
+                    let val_len =
+                        u32::from_le_bytes([payload[16], payload[17], payload[18], payload[19]])
+                            as usize;
+                    if let Some(val_end) = val_offset.checked_add(val_len)
+                        && val_end <= length
+                    {
+                        let entries = parse_attribute_list_entries(&payload[val_offset..val_end]);
+                        for entry in entries {
+                            if entry.attr_type == 0x80
+                                && entry.name_len == 0
+                                && entry.record_id != record_id as u64
+                            {
+                                attr_list_has_external_data = true;
+                                break;
+                            }
+                        }
+                    }
+                }
             }
             0xC0 => {
                 has_reparse_point = true;
@@ -592,7 +489,9 @@ fn parse_record_single_pass(
                     let val_len =
                         u32::from_le_bytes([payload[16], payload[17], payload[18], payload[19]])
                             as usize;
-                    if val_len >= 4 && val_offset + 4 <= length {
+                    if val_len >= 4
+                        && val_offset.checked_add(4).is_some_and(|end| end <= length)
+                    {
                         reparse_tag = Some(u32::from_le_bytes([
                             payload[val_offset],
                             payload[val_offset + 1],
@@ -605,7 +504,7 @@ fn parse_record_single_pass(
             _ => {}
         }
 
-        offset += length;
+        offset = attr_end;
     }
 
     if raw_links.is_empty() && !has_attr_list {
@@ -613,8 +512,11 @@ fn parse_record_single_pass(
     }
 
     let (actual_size, size_is_trusted) = match unnamed_data_size {
-        Some(size) if size > 0 => (size, true),
-        Some(0) if fallback_size == 0 && !has_attr_list && !has_reparse_point => (0, true),
+        Some(size) if size > 0 && !attr_list_has_external_data => (size, true),
+        Some(0) if fallback_size == 0 && !attr_list_has_external_data && !has_reparse_point => {
+            (0, true)
+        }
+        Some(size) if size > 0 => (size, false),
         _ => (fallback_size, false),
     };
 
@@ -669,11 +571,14 @@ fn parse_record_single_pass(
 
     let (parent_record_id, name_offset, name_len, name_priority) = if base_record_id == 0
         && let Some(first) = raw_links.pop()
+        && let Ok(parent_u32) = u32::try_from(first.parent_ref)
     {
         let (off, len) = decode_utf16_into_string(first.name_raw, local_name_buf);
-        (first.parent_ref as u32, off, len, first.priority)
+        (parent_u32, off, len, first.priority)
+    } else if let Ok(base_u32) = u32::try_from(base_record_id) {
+        (base_u32, 0, 0, 0)
     } else {
-        (base_record_id as u32, 0, 0, 0)
+        return None;
     };
 
     // Any remaining links (hardlinks or links extracted from extension records)
@@ -759,7 +664,10 @@ fn find_target_record_in_memory_flat(
 
     for segment in components {
         let mut found = false;
-        let mut child_record = first_child[current_record as usize];
+        let Some(&initial_child) = first_child.get(current_record as usize) else {
+            return 5;
+        };
+        let mut child_record = initial_child;
         while child_record != NO_INDEX {
             if let Some(entry) = mft_entries.get(child_record as usize)
                 && entry.is_present()
@@ -771,7 +679,10 @@ fn find_target_record_in_memory_flat(
                 found = true;
                 break;
             }
-            child_record = next_sibling[child_record as usize];
+            let Some(&next) = next_sibling.get(child_record as usize) else {
+                break;
+            };
+            child_record = next;
         }
         if !found {
             return 5; // Fallback to root directory if the nested hierarchy cannot be mapped
@@ -830,10 +741,17 @@ fn process_mft_chunks(
             }
             let records_count = chunk.bytes_read / MFT_RECORD_SIZE;
             let start_idx = chunk.start_record_id as usize;
-            let safe_records_count = records_count.min(max_records as usize - start_idx);
+            let safe_records_count = records_count.min((max_records as usize).saturating_sub(start_idx));
+            if safe_records_count == 0 || next_chunk_idx == u16::MAX {
+                let _ = empty_tx.send(chunk.buffer);
+                continue;
+            }
 
             let gap = start_idx.saturating_sub(current_pos);
-            let total_needed = gap + safe_records_count;
+            let Some(total_needed) = gap.checked_add(safe_records_count) else {
+                let _ = empty_tx.send(chunk.buffer);
+                continue;
+            };
 
             let slice = std::mem::take(&mut remaining_slice);
 
@@ -845,7 +763,7 @@ fn process_mft_chunks(
                 current_pos = start_idx + safe_records_count;
 
                 let chunk_idx = next_chunk_idx;
-                next_chunk_idx = next_chunk_idx.saturating_add(1);
+                next_chunk_idx += 1;
 
                 let side_channel_links = &side_channel_links;
                 let name_chunks_slot = &name_chunks_slot;
@@ -1140,17 +1058,21 @@ fn process_mft_chunks(
         if scan_cancel.load(Ordering::Relaxed) {
             return;
         }
-        let mut child_record = first_child[frame.record_id as usize];
+        let Some(&initial_child) = first_child.get(frame.record_id as usize) else {
+            continue;
+        };
+        let mut child_record = initial_child;
         while child_record != NO_INDEX {
             let child_record_idx = child_record as usize;
-            if child_record_idx >= mft_entries.len() {
-                child_record = next_sibling[child_record_idx];
-                continue;
-            }
-
-            let entry = &mft_entries[child_record_idx];
+            let Some(entry) = mft_entries.get(child_record_idx) else {
+                break;
+            };
+            let next_child = next_sibling
+                .get(child_record_idx)
+                .copied()
+                .unwrap_or(NO_INDEX);
             if !entry.is_present() {
-                child_record = next_sibling[child_record_idx];
+                child_record = next_child;
                 continue;
             }
 
@@ -1355,7 +1277,7 @@ fn scan_mft_file_sequential(
     let file_len = file.metadata()?.len();
     let max_records = file_len / MFT_RECORD_SIZE as u64;
 
-    if max_records == 0 || max_records > 50_000_000 {
+    if !(6..=50_000_000).contains(&max_records) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "MFT file size descriptor is invalid or excessively large",
@@ -1485,35 +1407,10 @@ pub fn try_scan_mft(
     let boot_sector: &mut [u8] = bytemuck::cast_slice_mut(&mut aligned_boot_buffer);
     raw_disk.read_exact(&mut boot_sector[..4096])?;
 
-    if &boot_sector[3..11] != b"NTFS    " || boot_sector[510] != 0x55 || boot_sector[511] != 0xAA {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "Volume boot sector is not a valid NTFS partition",
-        )
-        .into());
-    }
-
-    let sector_size =
-        u16::from_le_bytes(boot_sector[0x0B..0x0D].try_into().unwrap_or([0; 2])) as u64;
-    let sectors_per_cluster = boot_sector[0x0D] as u64;
-
-    let cluster_size = sector_size
-        .checked_mul(sectors_per_cluster)
-        .ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "Cluster size calculation overflowed",
-            )
-        })?;
-
-    let mft_lcn = u64::from_le_bytes(boot_sector[0x30..0x38].try_into().unwrap_or([0; 8]));
-
-    let mft_start_offset = mft_lcn.checked_mul(cluster_size).ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "MFT start offset calculation overflowed",
-        )
-    })?;
+    let boot = parse_boot_sector(&boot_sector[..512])
+        .map_err(|msg| std::io::Error::new(std::io::ErrorKind::InvalidData, msg))?;
+    let cluster_size = boot.cluster_size;
+    let mft_start_offset = boot.mft_start_offset;
 
     // 2. Read MFT Record 0 ($MFT) using the same 4096-byte aligned direct I/O handle
     let aligned_mft_offset = mft_start_offset & !4095;
@@ -1551,8 +1448,8 @@ pub fn try_scan_mft(
 
     let max_records = mft_allocated_len / MFT_RECORD_SIZE as u64;
 
-    // Hardening: Protect against OOM allocation panics on corrupted volume descriptors
-    if max_records == 0 || max_records > 50_000_000 {
+    // Hardening: Protect against OOM allocation panics and <6-record root indexing
+    if !(6..=50_000_000).contains(&max_records) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "MFT allocation length is invalid or excessively large",
@@ -1581,17 +1478,26 @@ pub fn try_scan_mft(
         let mut current_record_id = 0u64;
 
         for run in mft_runs {
-            let length_bytes = run.length_clusters * cluster_size;
+            let Some(length_bytes) = run.length_clusters.checked_mul(cluster_size) else {
+                break;
+            };
             let mut bytes_left = length_bytes;
 
             if let Some(lcn) = run.lcn {
-                let start_byte = lcn as u64 * cluster_size;
+                let Some(start_byte) = u64::try_from(lcn)
+                    .ok()
+                    .and_then(|u| u.checked_mul(cluster_size))
+                else {
+                    break;
+                };
                 if raw_disk_clone.seek(SeekFrom::Start(start_byte)).is_ok() {
                     while bytes_left > 0 && current_record_id < max_records {
                         if scan_cancel_clone.load(Ordering::Relaxed) {
                             break;
                         }
-                        let actual_needed = (bytes_left as usize).min(CHUNK_SIZE);
+                        let actual_needed = usize::try_from(bytes_left)
+                            .unwrap_or(CHUNK_SIZE)
+                            .min(CHUNK_SIZE);
 
                         // Windows Direct I/O Safeguard: Round up the read size
                         // to the nearest 4096-byte sector boundary.
@@ -1615,7 +1521,8 @@ pub fn try_scan_mft(
                             start_record_id: current_record_id,
                             bytes_read: actual_needed,
                         };
-                        current_record_id += (actual_needed / MFT_RECORD_SIZE) as u64;
+                        current_record_id =
+                            current_record_id.saturating_add((actual_needed / MFT_RECORD_SIZE) as u64);
 
                         if filled_tx.send(chunk).is_err() {
                             break;
@@ -1625,7 +1532,7 @@ pub fn try_scan_mft(
                     }
                 }
             } else {
-                let sparse_records = (run.length_clusters * cluster_size) / MFT_RECORD_SIZE as u64;
+                let sparse_records = length_bytes / MFT_RECORD_SIZE as u64;
                 current_record_id = current_record_id.saturating_add(sparse_records);
             }
         }

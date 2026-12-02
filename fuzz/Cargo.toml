@@ -1,0 +1,44 @@
+[package]
+name = "edirstat-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+members = ["."]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+edirstat = { path = "../crates/edirstat", default-features = false }
+edirstat-core = { path = "../crates/edirstat-core" }
+
+[[bin]]
+name = "mft_record"
+path = "fuzz_targets/mft_record.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mft_data_runs"
+path = "fuzz_targets/mft_data_runs.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mft_boot_sector"
+path = "fuzz_targets/mft_boot_sector.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "snapshot_load"
+path = "fuzz_targets/snapshot_load.rs"
+test = false
+doc = false
+bench = false

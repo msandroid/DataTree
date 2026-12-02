@@ -52,6 +52,10 @@ struct Args {
     #[arg(long)]
     cleanups: bool,
 
+    /// Optional TOML file providing custom cleanup rules and disabled built-in rule IDs (used with --cleanups)
+    #[arg(long)]
+    rules: Option<PathBuf>,
+
     /// Compare the target directory or snapshot against a baseline snapshot (.edst/.edst.zst); print JSON and exit
     #[arg(long)]
     diff: Option<PathBuf>,
@@ -63,35 +67,54 @@ struct Args {
     /// Restrict directory traversal to the same filesystem/device boundary
     #[arg(long, short = 'x', alias = "one-file-system")]
     same_filesystem: bool,
+
+    /// Skip raw NTFS MFT scanning and force the user-mode bulk directory walker
+    #[arg(long)]
+    no_mft: bool,
 }
 
 fn run_benchmark(
     path_opt: Option<PathBuf>,
     same_filesystem: bool,
+    allow_mft: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let path = path_opt.ok_or("Error: A path must be provided for benchmarking.")?;
-    if !path.exists() {
+    let is_ssh = is_ssh_uri(&path);
+    if !is_ssh && !path.exists() {
         return Err(format!("Error: Path does not exist: {}", path.display()).into());
     }
-    let path = std::fs::canonicalize(&path)?;
+    let path = if is_ssh {
+        path
+    } else {
+        std::fs::canonicalize(&path)?
+    };
 
-    let is_mft = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .is_some_and(|s| s.eq_ignore_ascii_case("$mft"));
+    let is_mft = !is_ssh
+        && path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("$mft"));
 
-    if !is_mft && !path.is_dir() {
+    if !is_ssh && !is_mft && !path.is_dir() {
         return Err(format!("Error: Path is not a directory: {}", path.display()).into());
     }
 
     println!(
         "Running edirstat benchmark on {}: {}",
-        if is_mft { "mft" } else { "dir" },
+        if is_ssh {
+            "ssh"
+        } else if is_mft {
+            "mft"
+        } else {
+            "dir"
+        },
         path.display()
     );
 
     let shared_state = Arc::new(SharedState::new());
-    let traversal_engine = Arc::new(TraversalEngine::new(shared_state.scan_stats.clone()));
+    let traversal_engine = Arc::new(
+        TraversalEngine::new(shared_state.scan_stats.clone()).with_allow_mft(allow_mft),
+    );
     let (tx, rx) = crossbeam::channel::unbounded();
 
     let start = std::time::Instant::now();
@@ -132,17 +155,23 @@ fn run_headless_scan_and_save(
     no_compression: bool,
     same_filesystem: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    if !scan_path.exists() {
+    let is_ssh = is_ssh_uri(scan_path);
+    if !is_ssh && !scan_path.exists() {
         return Err(format!("Error: Scan path does not exist: {}", scan_path.display()).into());
     }
-    let scan_path = std::fs::canonicalize(scan_path)?;
+    let scan_path = if is_ssh {
+        scan_path.to_path_buf()
+    } else {
+        std::fs::canonicalize(scan_path)?
+    };
 
-    let is_mft = scan_path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .is_some_and(|s| s.eq_ignore_ascii_case("$mft"));
+    let is_mft = !is_ssh
+        && scan_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("$mft"));
 
-    if !is_mft && !scan_path.is_dir() {
+    if !is_ssh && !is_mft && !scan_path.is_dir() {
         return Err(format!(
             "Error: Scan path is not a directory: {}",
             scan_path.display()
@@ -198,21 +227,41 @@ fn run_headless_scan_and_save(
     Ok(())
 }
 
+fn is_ssh_uri(path: &Path) -> bool {
+    path.to_str()
+        .is_some_and(|s| crate::engine::ssh::SshTarget::parse(s).is_some())
+}
+
 fn scan_directory(
     path: &Path,
     same_filesystem: bool,
 ) -> Result<Arc<SharedState>, Box<dyn std::error::Error>> {
-    let path = std::fs::canonicalize(path)?;
-    let is_mft = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .is_some_and(|s| s.eq_ignore_ascii_case("$mft"));
-    if !is_mft && !path.is_dir() {
-        return Err(format!("Error: Path is not a directory: {}", path.display()).into());
-    }
+    scan_directory_with_opts(path, same_filesystem, true)
+}
+
+fn scan_directory_with_opts(
+    path: &Path,
+    same_filesystem: bool,
+    allow_mft: bool,
+) -> Result<Arc<SharedState>, Box<dyn std::error::Error>> {
+    let path = if is_ssh_uri(path) {
+        path.to_path_buf()
+    } else {
+        let canonical = std::fs::canonicalize(path)?;
+        let is_mft = canonical
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("$mft"));
+        if !is_mft && !canonical.is_dir() {
+            return Err(format!("Error: Path is not a directory: {}", canonical.display()).into());
+        }
+        canonical
+    };
 
     let shared_state = Arc::new(SharedState::new());
-    let traversal_engine = Arc::new(TraversalEngine::new(shared_state.scan_stats.clone()));
+    let traversal_engine = Arc::new(
+        TraversalEngine::new(shared_state.scan_stats.clone()).with_allow_mft(allow_mft),
+    );
     let (tx, rx) = crossbeam::channel::unbounded();
     let handle = traversal_engine.start_traversal(
         path.clone(),
@@ -261,12 +310,23 @@ fn json_escape(s: &str) -> String {
     out
 }
 
-fn run_cleanups(path: &Path, same_filesystem: bool) -> Result<(), Box<dyn std::error::Error>> {
-    if !path.exists() {
+fn run_cleanups(
+    path: &Path,
+    same_filesystem: bool,
+    rules_path: Option<&Path>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !is_ssh_uri(path) && !path.exists() {
         return Err(format!("Error: Path does not exist: {}", path.display()).into());
     }
     let snap = load_or_scan_snapshot(path, same_filesystem)?;
-    let report = cleanup::analyze(&snap, &cleanup::CleanupContext::current());
+    let ctx = cleanup::CleanupContext::current();
+    let report = if let Some(rp) = rules_path {
+        let rule_set = cleanup::CleanupRuleSet::from_toml_file(rp)
+            .map_err(|e| format!("Error loading cleanup rules {}: {e}", rp.display()))?;
+        cleanup::analyze_with_rules(&snap, &ctx, &rule_set)
+    } else {
+        cleanup::analyze(&snap, &ctx)
+    };
     print!(
         "{{\"regenerable_bytes\":{},\"regenerable_allocated_bytes\":{},\"tool_mediated_bytes\":{},\"tool_mediated_allocated_bytes\":{},\"findings\":[",
         report.regenerable_bytes,
@@ -283,15 +343,16 @@ fn run_cleanups(path: &Path, same_filesystem: bool) -> Result<(), Box<dyn std::e
         let cmd_json = f
             .rule
             .command
+            .as_deref()
             .map_or_else(|| "null".to_string(), |c| format!("\"{}\"", json_escape(c)));
         let age_json = f
             .age_days
             .map_or_else(|| "null".to_string(), |d| d.to_string());
         print!(
             "{{\"rule_id\":\"{}\",\"tier\":\"{}\",\"title\":\"{}\",\"path\":\"{}\",\"size\":{},\"allocated\":{},\"age_days\":{},\"command\":{}}}",
-            json_escape(f.rule.id),
+            json_escape(f.rule.id.as_ref()),
             f.rule.tier.as_str(),
-            json_escape(f.rule.title),
+            json_escape(f.rule.title.as_ref()),
             json_escape(&full),
             f.size,
             f.allocated,
@@ -315,7 +376,7 @@ fn run_diff_cli(
         )
         .into());
     }
-    if !target_path.exists() {
+    if !is_ssh_uri(target_path) && !target_path.exists() {
         return Err(format!(
             "Error: Target path does not exist: {}",
             target_path.display()
@@ -365,7 +426,7 @@ fn run_export(
     files_only: bool,
     same_filesystem: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    if !scan_path.exists() {
+    if !is_ssh_uri(scan_path) && !scan_path.exists() {
         return Err(format!("Error: Scan path does not exist: {}", scan_path.display()).into());
     }
     let shared_state = scan_directory(scan_path, same_filesystem)?;
@@ -381,9 +442,10 @@ fn run_export(
 fn run_ui_bench(
     path_opt: Option<PathBuf>,
     same_filesystem: bool,
+    allow_mft: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let path = path_opt.ok_or("Error: A path must be provided for --bench-ui.")?;
-    if !path.exists() {
+    if !is_ssh_uri(&path) && !path.exists() {
         return Err(format!("Error: Path does not exist: {}", path.display()).into());
     }
 
@@ -392,11 +454,13 @@ fn run_ui_bench(
     let mut engine_code = 0u8;
     let mut files = 0usize;
     let mut dirs = 0usize;
+    let mut last_node_count = 0usize;
+    let mut settled_mem = None;
 
     // 2 warmup + 3 measured passes
     for iteration in 0..5 {
         let start_scan = std::time::Instant::now();
-        let shared_state = scan_directory(&path, same_filesystem)?;
+        let shared_state = scan_directory_with_opts(&path, same_filesystem, allow_mft)?;
         let scan_elapsed = start_scan.elapsed();
 
         let snapshot = shared_state.current_snapshot.load();
@@ -417,7 +481,11 @@ fn run_ui_bench(
             .scan_stats
             .dirs_scanned
             .load(std::sync::atomic::Ordering::SeqCst);
+        last_node_count = snapshot.nodes.len();
 
+        if iteration == 4 {
+            settled_mem = edirstat_native::current_process_memory();
+        }
         if iteration >= 2 {
             scan_ms.push(scan_elapsed.as_secs_f64() * 1000.0);
             layout_ms.push(layout_elapsed.as_secs_f64() * 1000.0);
@@ -432,10 +500,18 @@ fn run_ui_bench(
     let engine = match engine_code {
         1 => "MFT",
         2 => "Walk",
+        3 => "USN",
+        4 => "SSH",
         _ => "none",
     };
+    let mem = settled_mem.unwrap_or_default();
+    #[expect(clippy::cast_precision_loss)]
+    let total_nodes = last_node_count.max(files.saturating_add(dirs)).max(1) as f64;
+    #[expect(clippy::cast_precision_loss)]
+    let bytes_per_node = mem.working_set_bytes as f64 / total_nodes;
     println!(
-        "{{\"scan_ms\":{avg_scan:.3},\"layout_ms\":{avg_layout:.3},\"time_to_interactive_ms\":{tti:.3},\"engine\":\"{engine}\",\"files\":{files},\"dirs\":{dirs},\"warmup\":2,\"measured\":3}}"
+        "{{\"scan_ms\":{avg_scan:.3},\"layout_ms\":{avg_layout:.3},\"time_to_interactive_ms\":{tti:.3},\"engine\":\"{engine}\",\"files\":{files},\"dirs\":{dirs},\"nodes\":{last_node_count},\"settled_working_set_bytes\":{},\"peak_working_set_bytes\":{},\"private_commit_bytes\":{},\"bytes_per_node\":{bytes_per_node:.2},\"warmup\":2,\"measured\":3}}",
+        mem.working_set_bytes, mem.peak_working_set_bytes, mem.private_commit_bytes
     );
     Ok(())
 }
@@ -481,13 +557,15 @@ pub fn run_main() -> anyhow::Result<()> {
     let args = Args::parse();
 
     if args.benchmark {
-        run_benchmark(args.path, args.same_filesystem).map_err(|e| anyhow::anyhow!("{e}"))?;
+        run_benchmark(args.path, args.same_filesystem, !args.no_mft)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
 
         return Ok(());
     }
 
     if args.bench_ui {
-        run_ui_bench(args.path, args.same_filesystem).map_err(|e| anyhow::anyhow!("{e}"))?;
+        run_ui_bench(args.path, args.same_filesystem, !args.no_mft)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
         return Ok(());
     }
 
@@ -496,7 +574,8 @@ pub fn run_main() -> anyhow::Result<()> {
             eprintln!("Error: A path or snapshot must be provided with --cleanups.");
             std::process::exit(1);
         });
-        run_cleanups(&scan_path, args.same_filesystem).map_err(|e| anyhow::anyhow!("{e}"))?;
+        run_cleanups(&scan_path, args.same_filesystem, args.rules.as_deref())
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
         return Ok(());
     }
 

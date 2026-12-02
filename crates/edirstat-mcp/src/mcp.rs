@@ -11,25 +11,60 @@ use serde::Deserialize;
 
 use crate::error::ApiError;
 use crate::model::{
-    CONFIRM_PERMANENT, CONFIRM_TRASH, DeleteModeArg, PERMANENT_DELETE_ENV, SortKey, json_error,
-    json_ok,
+    CONFIRM_PERMANENT, CONFIRM_TRASH, DeleteModeArg, PERMANENT_DELETE_ENV, READ_ONLY_ENV, SortKey,
+    json_error, json_ok,
 };
 use crate::session::Session;
+
+/// Returns `true` when `DATATREE_READ_ONLY` is set to a truthy value.
+#[must_use]
+pub fn read_only_from_env() -> bool {
+    std::env::var(READ_ONLY_ENV)
+        .is_ok_and(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes"))
+}
 
 #[derive(Clone)]
 pub struct DataTreeMcp {
     #[allow(dead_code)]
     tool_router: ToolRouter<Self>,
     session: Arc<Mutex<Session>>,
+    read_only: bool,
 }
 
 impl DataTreeMcp {
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            tool_router: Self::tool_router(),
-            session: Session::shared(),
+        Self::new_with_options(false)
+    }
+
+    #[must_use]
+    pub fn new_with_options(read_only: bool) -> Self {
+        let mut tool_router = Self::tool_router();
+        if read_only {
+            // Protocol-level lock: remove delete tools from the advertised & callable
+            // router so AI agents cannot discover or invoke any destructive action.
+            tool_router.remove_route("plan_delete");
+            tool_router.remove_route("confirm_delete");
         }
+        Self {
+            tool_router,
+            session: Session::shared_with_options(read_only),
+            read_only,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    #[must_use]
+    pub fn list_tool_names(&self) -> Vec<String> {
+        self.tool_router
+            .list_all()
+            .into_iter()
+            .map(|t| t.name.into_owned())
+            .collect()
     }
 }
 
@@ -486,9 +521,52 @@ impl DataTreeMcp {
 impl ServerHandler for DataTreeMcp {}
 
 /// Speak MCP over stdin/stdout. Logs must go to stderr only.
-pub async fn serve_stdio() -> anyhow::Result<()> {
-    let server = DataTreeMcp::new();
+pub async fn serve_stdio(read_only: bool) -> anyhow::Result<()> {
+    let effective_read_only = read_only || read_only_from_env();
+    let server = DataTreeMcp::new_with_options(effective_read_only);
     let running = server.serve(stdio()).await?;
     running.waiting().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_default_router_exposes_delete_tools() {
+        let server = DataTreeMcp::new();
+        assert!(!server.is_read_only());
+        let names = server.list_tool_names();
+        assert!(names.iter().any(|n| n == "scan"));
+        assert!(names.iter().any(|n| n == "plan_delete"));
+        assert!(names.iter().any(|n| n == "confirm_delete"));
+    }
+
+    #[test]
+    fn test_read_only_router_hides_delete_tools_and_blocks_session() {
+        let server = DataTreeMcp::new_with_options(true);
+        assert!(server.is_read_only());
+        let names = server.list_tool_names();
+        assert!(names.iter().any(|n| n == "scan"));
+        assert!(names.iter().any(|n| n == "suggest_cleanups"));
+        assert!(
+            !names.iter().any(|n| n == "plan_delete"),
+            "plan_delete must be excluded in read-only mode"
+        );
+        assert!(
+            !names.iter().any(|n| n == "confirm_delete"),
+            "confirm_delete must be excluded in read-only mode"
+        );
+
+        let (plan_res, confirm_res) = {
+            let mut session = server.session.lock();
+            (
+                session.plan_delete(&["C:\\tmp".to_owned()], DeleteModeArg::Trash),
+                session.confirm_delete("plan-1", "tok-1", CONFIRM_TRASH),
+            )
+        };
+        assert!(plan_res.is_err());
+        assert!(confirm_res.is_err());
+    }
 }

@@ -26,6 +26,7 @@ pub struct Session {
     scan_path: Option<PathBuf>,
     last_elapsed_ms: f64,
     plans: std::collections::HashMap<String, DeletePlan>,
+    read_only: bool,
 }
 
 impl Default for Session {
@@ -37,17 +38,33 @@ impl Default for Session {
 impl Session {
     #[must_use]
     pub fn new() -> Self {
+        Self::new_with_options(false)
+    }
+
+    #[must_use]
+    pub fn new_with_options(read_only: bool) -> Self {
         Self {
             shared: Arc::new(SharedState::new()),
             scan_path: None,
             last_elapsed_ms: 0.0,
             plans: std::collections::HashMap::new(),
+            read_only,
         }
     }
 
     #[must_use]
     pub fn shared() -> Arc<Mutex<Self>> {
-        Arc::new(Mutex::new(Self::new()))
+        Self::shared_with_options(false)
+    }
+
+    #[must_use]
+    pub fn shared_with_options(read_only: bool) -> Arc<Mutex<Self>> {
+        Arc::new(Mutex::new(Self::new_with_options(read_only)))
+    }
+
+    #[must_use]
+    pub const fn is_read_only(&self) -> bool {
+        self.read_only
     }
 
     pub fn list_volumes() -> Vec<VolumeInfo> {
@@ -272,6 +289,11 @@ impl Session {
         paths: &[String],
         mode: DeleteModeArg,
     ) -> Result<DeletePlanView, ApiError> {
+        if self.read_only {
+            return Err(ApiError::msg(
+                "MCP server is running in strict read-only mode; delete tools are disabled.",
+            ));
+        }
         delete::purge_expired(&mut self.plans);
         let snapshot = self.shared.current_snapshot.load();
         let (plan, view) = delete::plan_delete(&snapshot, paths, mode)?;
@@ -285,6 +307,11 @@ impl Session {
         token: &str,
         confirm: &str,
     ) -> Result<DeleteResult, ApiError> {
+        if self.read_only {
+            return Err(ApiError::msg(
+                "MCP server is running in strict read-only mode; delete tools are disabled.",
+            ));
+        }
         delete::purge_expired(&mut self.plans);
         let plan = self
             .plans
@@ -319,15 +346,15 @@ impl Session {
         let items = report.findings[start..end]
             .iter()
             .map(|f| CleanupItemView {
-                rule_id: f.rule.id.to_owned(),
+                rule_id: f.rule.id.as_ref().to_owned(),
                 tier: f.rule.tier.as_str().to_owned(),
-                title: f.rule.title.to_owned(),
+                title: f.rule.title.as_ref().to_owned(),
                 path: clean_unc_path(&snapshot.get_full_path(f.node_index)).into_owned(),
                 size: f.size,
                 allocated: f.allocated,
                 age_days: f.age_days,
-                restore_hint: f.rule.restore_hint.to_owned(),
-                command: f.rule.command.map(str::to_owned),
+                restore_hint: f.rule.restore_hint.as_ref().to_owned(),
+                command: f.rule.command.as_deref().map(str::to_owned),
             })
             .collect();
 

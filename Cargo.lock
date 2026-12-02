@@ -1319,6 +1319,7 @@ dependencies = [
  "crossbeam",
  "edirstat-core",
  "edirstat-gui",
+ "edirstat-native",
  "eframe",
  "mimalloc-rspack",
  "parking_lot",
@@ -1341,6 +1342,7 @@ dependencies = [
  "getrandom 0.3.4",
  "serde",
  "thiserror 2.0.20",
+ "toml",
  "trash",
  "winapi-util",
  "xgx_intern",
@@ -1412,6 +1414,15 @@ dependencies = [
  "sysinfo",
  "thiserror 2.0.20",
  "tokio",
+]
+
+[[package]]
+name = "edirstat-native"
+version = "2.4.0"
+dependencies = [
+ "compact_str",
+ "libc",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

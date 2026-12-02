@@ -110,8 +110,8 @@ impl Coordinator {
                             if no_permission {
                                 dir_node.flags |= FileNode::FLAG_NO_PERMISSION;
                             }
-                            arena.push(dir_node);
-                            last_child_map.push(NO_INDEX);
+                            push_bounded(&mut arena, dir_node);
+                            push_bounded(&mut last_child_map, NO_INDEX);
 
                             // Map worker's local child ID to our global index using the child's creator worker ID
                             register_id(
@@ -177,8 +177,8 @@ impl Coordinator {
                             if is_special {
                                 file_node.flags |= FileNode::FLAG_SPECIAL;
                             }
-                            arena.push(file_node);
-                            last_child_map.push(NO_INDEX);
+                            push_bounded(&mut arena, file_node);
+                            push_bounded(&mut last_child_map, NO_INDEX);
 
                             // Connect child to sibling chain in O(1)
                             connect_child(
@@ -271,11 +271,18 @@ impl Coordinator {
                 .extension_stats
                 .store(Arc::new(direct.extension_stats));
         } else {
+            // Release transient walk-only lookup tables before allocating
+            // `dir_counts` so temporary structures never overlap peak RAM.
+            drop(id_map);
+            drop(last_child_map);
+            let finished_pool = Arc::new(string_pool.finish());
+            arena.shrink_to_fit();
+
             // Final size propagation and dir counts in a single reverse sweep
             let dir_counts = Arc::new(propagate_all_sizes_and_dir_counts(&mut arena));
             let snapshot = FileArenaSnapshot {
                 nodes: Arc::new(NodeStorage::Owned(arena)),
-                string_pool: Arc::new(string_pool.finish()),
+                string_pool: finished_pool,
                 dir_counts,
             };
             self.shared_state.store_snapshot(snapshot);
@@ -290,6 +297,19 @@ impl Coordinator {
 
         self.shared_state.is_scanning.store(false, Ordering::SeqCst);
     }
+}
+
+/// Threshold above which `Vec` growth switches from 2x doubling to +25%
+/// increments to avoid huge reallocation spikes (e.g. 4.19M -> 8.39M nodes).
+const BOUNDED_GROWTH_THRESHOLD: usize = 524_288;
+
+#[inline]
+fn push_bounded<T>(vec: &mut Vec<T>, value: T) {
+    let cap = vec.capacity();
+    if vec.len() == cap && cap >= BOUNDED_GROWTH_THRESHOLD {
+        vec.reserve_exact(cap / 4);
+    }
+    vec.push(value);
 }
 
 /// Accumulates file sizes, counts, latest timestamps, and subdirectory counts

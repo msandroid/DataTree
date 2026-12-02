@@ -23,15 +23,24 @@ pub struct InstallResult {
     pub status: String,
 }
 
-fn mcp_stdio_entry() -> Value {
+fn mcp_stdio_entry(read_only: bool) -> Value {
+    let args: Vec<&str> = if read_only {
+        vec!["mcp", "--read-only"]
+    } else {
+        vec!["mcp"]
+    };
     json!({
         "type": "stdio",
         "command": "datatree-mcp",
-        "args": ["mcp"]
+        "args": args
     })
 }
 
-fn merge_mcp_servers(path: &Path, server_name: &str) -> Result<InstallResult, ApiError> {
+fn merge_mcp_servers(
+    path: &Path,
+    server_name: &str,
+    read_only: bool,
+) -> Result<InstallResult, ApiError> {
     let mut root = if path.exists() {
         let text = fs::read_to_string(path)?;
         serde_json::from_str(&text).unwrap_or_else(|_| json!({}))
@@ -50,7 +59,7 @@ fn merge_mcp_servers(path: &Path, server_name: &str) -> Result<InstallResult, Ap
     } else {
         "created"
     };
-    map.insert(server_name.to_owned(), mcp_stdio_entry());
+    map.insert(server_name.to_owned(), mcp_stdio_entry(read_only));
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -99,7 +108,7 @@ fn antigravity_path(global: bool) -> Result<PathBuf, ApiError> {
     }
 }
 
-fn install_codex() -> Result<InstallResult, ApiError> {
+fn install_codex(read_only: bool) -> Result<InstallResult, ApiError> {
     let path = home_dir()?.join(".codex").join("config.toml");
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -120,7 +129,14 @@ fn install_codex() -> Result<InstallResult, ApiError> {
     if !next.is_empty() && !next.ends_with('\n') {
         next.push('\n');
     }
-    next.push_str("\n[mcp_servers.datatree]\ncommand = \"datatree-mcp\"\nargs = [\"mcp\"]\n");
+    let args_toml = if read_only {
+        "[\"mcp\", \"--read-only\"]"
+    } else {
+        "[\"mcp\"]"
+    };
+    next.push_str("\n[mcp_servers.datatree]\ncommand = \"datatree-mcp\"\nargs = ");
+    next.push_str(args_toml);
+    next.push('\n');
     fs::write(&path, next)?;
     Ok(InstallResult {
         target: "codex".to_owned(),
@@ -129,23 +145,27 @@ fn install_codex() -> Result<InstallResult, ApiError> {
     })
 }
 
-pub fn install(targets: &[InstallTarget], global: bool) -> Result<Vec<InstallResult>, ApiError> {
+pub fn install(
+    targets: &[InstallTarget],
+    global: bool,
+    read_only: bool,
+) -> Result<Vec<InstallResult>, ApiError> {
     let mut results = Vec::new();
     for target in targets {
         let result = match target {
             InstallTarget::Cursor => {
-                let mut r = merge_mcp_servers(&cursor_path(global)?, "datatree")?;
+                let mut r = merge_mcp_servers(&cursor_path(global)?, "datatree", read_only)?;
                 r.target = "cursor".to_owned();
                 r
             }
             InstallTarget::Claude => {
-                let mut r = merge_mcp_servers(&claude_path(global)?, "datatree")?;
+                let mut r = merge_mcp_servers(&claude_path(global)?, "datatree", read_only)?;
                 r.target = "claude".to_owned();
                 r
             }
-            InstallTarget::Codex => install_codex()?,
+            InstallTarget::Codex => install_codex(read_only)?,
             InstallTarget::Antigravity => {
-                let mut r = merge_mcp_servers(&antigravity_path(global)?, "datatree")?;
+                let mut r = merge_mcp_servers(&antigravity_path(global)?, "datatree", read_only)?;
                 r.target = "antigravity".to_owned();
                 r
             }

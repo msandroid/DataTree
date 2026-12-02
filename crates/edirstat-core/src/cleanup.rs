@@ -3,6 +3,7 @@
 //! both logical `size` and disk `allocated` bytes.
 
 use std::{
+    borrow::Cow,
     collections::HashSet,
     path::{Path, PathBuf},
     time::SystemTime,
@@ -70,24 +71,245 @@ enum RuleMatcher {
     DirExactName(&'static str),
 }
 
-/// One entry in the static cleanup rulepack.
+/// One entry in the compiled-in static cleanup rulepack.
 #[derive(Debug)]
+struct StaticCleanupRule {
+    id: &'static str,
+    tier: CleanupTier,
+    matcher: RuleMatcher,
+    title: &'static str,
+    restore_hint: &'static str,
+    command: Option<&'static str>,
+}
+
+/// Owned/borrowed rule matcher supporting both compiled-in and TOML-loaded rules.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DynamicRuleMatcher {
+    Path(Cow<'static, str>),
+    DirWithParentMarker {
+        dir: Cow<'static, str>,
+        marker: Cow<'static, str>,
+    },
+    DirWithParentExt {
+        dir: Cow<'static, str>,
+        ext: Cow<'static, str>,
+    },
+    DirWithChildMarker {
+        marker: Cow<'static, str>,
+    },
+    DirExactName(Cow<'static, str>),
+}
+
+/// A cleanup rule (either built-in zero-allocation or loaded from user TOML config).
+#[derive(Debug, Clone)]
 pub struct CleanupRule {
     /// Stable kebab-case identifier.
-    pub id: &'static str,
+    pub id: Cow<'static, str>,
     pub tier: CleanupTier,
-    matcher: RuleMatcher,
+    matcher: DynamicRuleMatcher,
     /// Short human-readable category title.
-    pub title: &'static str,
+    pub title: Cow<'static, str>,
     /// Cost/method to restore the data after cleanup.
-    pub restore_hint: &'static str,
+    pub restore_hint: Cow<'static, str>,
     /// Recommended tool command when [`CleanupTier::ToolMediated`].
-    pub command: Option<&'static str>,
+    pub command: Option<Cow<'static, str>>,
+}
+
+impl From<&StaticCleanupRule> for CleanupRule {
+    fn from(r: &StaticCleanupRule) -> Self {
+        let matcher = match r.matcher {
+            RuleMatcher::Path(p) => DynamicRuleMatcher::Path(Cow::Borrowed(p)),
+            RuleMatcher::DirWithParentMarker { dir, marker } => {
+                DynamicRuleMatcher::DirWithParentMarker {
+                    dir: Cow::Borrowed(dir),
+                    marker: Cow::Borrowed(marker),
+                }
+            }
+            RuleMatcher::DirWithParentExt { dir, ext } => DynamicRuleMatcher::DirWithParentExt {
+                dir: Cow::Borrowed(dir),
+                ext: Cow::Borrowed(ext),
+            },
+            RuleMatcher::DirWithChildMarker { marker } => DynamicRuleMatcher::DirWithChildMarker {
+                marker: Cow::Borrowed(marker),
+            },
+            RuleMatcher::DirExactName(dir) => DynamicRuleMatcher::DirExactName(Cow::Borrowed(dir)),
+        };
+        Self {
+            id: Cow::Borrowed(r.id),
+            tier: r.tier,
+            matcher,
+            title: Cow::Borrowed(r.title),
+            restore_hint: Cow::Borrowed(r.restore_hint),
+            command: r.command.map(Cow::Borrowed),
+        }
+    }
+}
+
+/// Combined set of built-in and optional user-defined TOML cleanup rules.
+#[derive(Debug, Clone)]
+pub struct CleanupRuleSet {
+    rules: Vec<CleanupRule>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TomlRuleFile {
+    #[serde(default)]
+    disabled: Vec<String>,
+    #[serde(default)]
+    rules: Vec<TomlRuleEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TomlParentMarker {
+    dir: String,
+    marker: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct TomlParentExt {
+    dir: String,
+    ext: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct TomlRuleEntry {
+    id: String,
+    #[serde(default = "default_regenerable")]
+    tier: CleanupTier,
+    title: String,
+    #[serde(default)]
+    restore_hint: String,
+    #[serde(default)]
+    command: Option<String>,
+    #[serde(default)]
+    match_path: Option<String>,
+    #[serde(default)]
+    match_exact_name: Option<String>,
+    #[serde(default)]
+    match_child_marker: Option<String>,
+    #[serde(default)]
+    match_parent_marker: Option<TomlParentMarker>,
+    #[serde(default)]
+    match_parent_ext: Option<TomlParentExt>,
+}
+
+const fn default_regenerable() -> CleanupTier {
+    CleanupTier::Regenerable
+}
+
+impl CleanupRuleSet {
+    /// Returns only the compiled-in default rules.
+    #[must_use]
+    pub fn builtin() -> Self {
+        Self {
+            rules: RULES.iter().map(CleanupRule::from).collect(),
+        }
+    }
+
+    /// Loads the default user TOML rules file (`<config_dir>/DataTree/cleanup-rules.toml`)
+    /// if present and merges it with built-in rules. Falls back cleanly to built-in
+    /// rules if the file is absent or fails to parse.
+    #[must_use]
+    pub fn load_default() -> Self {
+        if let Some(path) = default_rules_config_path()
+            && let Ok(text) = std::fs::read_to_string(&path)
+            && let Ok(merged) = Self::from_toml_str(&text)
+        {
+            return merged;
+        }
+        Self::builtin()
+    }
+
+    /// Loads and merges rules from an explicit TOML file path.
+    pub fn from_toml_file(path: &Path) -> Result<Self, String> {
+        let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        Self::from_toml_str(&text)
+    }
+
+    /// Parses a TOML override string and merges it on top of the built-in rulepack.
+    pub fn from_toml_str(toml_str: &str) -> Result<Self, String> {
+        let parsed: TomlRuleFile = toml::from_str(toml_str).map_err(|e| e.to_string())?;
+        let disabled: HashSet<&str> = parsed.disabled.iter().map(String::as_str).collect();
+        let mut rules: Vec<CleanupRule> = RULES
+            .iter()
+            .filter(|r| !disabled.contains(r.id))
+            .map(CleanupRule::from)
+            .collect();
+
+        for entry in parsed.rules {
+            if disabled.contains(entry.id.as_str()) {
+                continue;
+            }
+            let matcher = if let Some(p) = entry.match_path {
+                DynamicRuleMatcher::Path(Cow::Owned(p))
+            } else if let Some(exact) = entry.match_exact_name {
+                DynamicRuleMatcher::DirExactName(Cow::Owned(exact))
+            } else if let Some(marker) = entry.match_child_marker {
+                DynamicRuleMatcher::DirWithChildMarker {
+                    marker: Cow::Owned(marker),
+                }
+            } else if let Some(pm) = entry.match_parent_marker {
+                DynamicRuleMatcher::DirWithParentMarker {
+                    dir: Cow::Owned(pm.dir),
+                    marker: Cow::Owned(pm.marker),
+                }
+            } else if let Some(pe) = entry.match_parent_ext {
+                DynamicRuleMatcher::DirWithParentExt {
+                    dir: Cow::Owned(pe.dir),
+                    ext: Cow::Owned(pe.ext),
+                }
+            } else {
+                continue;
+            };
+
+            // Replace an existing rule with the same ID if present; otherwise append.
+            let new_rule = CleanupRule {
+                id: Cow::Owned(entry.id),
+                tier: entry.tier,
+                matcher,
+                title: Cow::Owned(entry.title),
+                restore_hint: Cow::Owned(entry.restore_hint),
+                command: entry.command.map(Cow::Owned),
+            };
+            if let Some(slot) = rules.iter_mut().find(|r| r.id == new_rule.id) {
+                *slot = new_rule;
+            } else {
+                rules.push(new_rule);
+            }
+        }
+
+        Ok(Self { rules })
+    }
+
+    #[must_use]
+    pub fn rules(&self) -> &[CleanupRule] {
+        &self.rules
+    }
+}
+
+/// Default user-editable cleanup rules location (`%APPDATA%\DataTree\cleanup-rules.toml`
+/// on Windows, `$XDG_CONFIG_HOME/DataTree/cleanup-rules.toml` or `~/.config/DataTree/cleanup-rules.toml` on Unix).
+#[must_use]
+pub fn default_rules_config_path() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    let base = std::env::var_os("APPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)?;
+    #[cfg(not(target_os = "windows"))]
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".config"))
+        })?;
+    Some(base.join("DataTree").join("cleanup-rules.toml"))
 }
 
 macro_rules! tier1 {
     ($id:literal, $matcher:expr, $title:literal, $hint:literal) => {
-        CleanupRule {
+        StaticCleanupRule {
             id: $id,
             tier: CleanupTier::Regenerable,
             matcher: $matcher,
@@ -100,7 +322,7 @@ macro_rules! tier1 {
 
 macro_rules! tier2 {
     ($id:literal, $path:literal, $title:literal, $hint:literal, $command:literal) => {
-        CleanupRule {
+        StaticCleanupRule {
             id: $id,
             tier: CleanupTier::ToolMediated,
             matcher: RuleMatcher::Path($path),
@@ -111,7 +333,7 @@ macro_rules! tier2 {
     };
 }
 
-static RULES: &[CleanupRule] = &[
+static RULES: &[StaticCleanupRule] = &[
     // ---- Regenerable: project fingerprint rules ----
     tier1!(
         "rust-target",
@@ -435,7 +657,8 @@ static RULES: &[CleanupRule] = &[
 /// Returns the static cleanup rulepack.
 #[must_use]
 pub fn rules() -> &'static [CleanupRule] {
-    RULES
+    static BUILTIN_CACHE: std::sync::OnceLock<Vec<CleanupRule>> = std::sync::OnceLock::new();
+    BUILTIN_CACHE.get_or_init(|| CleanupRuleSet::builtin().rules)
 }
 
 /// Environment inputs for cleanup analysis, injectable for deterministic tests.
@@ -477,7 +700,7 @@ pub struct CleanupFinding {
     /// Arena index of the flagged directory.
     pub node_index: u32,
     /// Rule that matched this directory.
-    pub rule: &'static CleanupRule,
+    pub rule: CleanupRule,
     /// Logical directory size in bytes.
     pub size: u64,
     /// Disk allocated bytes (falls back to `size` if zero).
@@ -510,23 +733,36 @@ impl CleanupReport {
     }
 }
 
-/// Evaluate the cleanup rulepack over `snapshot`.
+/// Evaluate the default cleanup rulepack (built-in + optional user TOML overrides) over `snapshot`.
 #[allow(clippy::cast_precision_loss)]
 #[must_use]
 pub fn analyze(snapshot: &FileArenaSnapshot, ctx: &CleanupContext) -> CleanupReport {
+    let rule_set = CleanupRuleSet::load_default();
+    analyze_with_rules(snapshot, ctx, &rule_set)
+}
+
+/// Evaluate an explicit [`CleanupRuleSet`] over `snapshot`.
+#[allow(clippy::cast_precision_loss)]
+#[must_use]
+pub fn analyze_with_rules(
+    snapshot: &FileArenaSnapshot,
+    ctx: &CleanupContext,
+    rule_set: &CleanupRuleSet,
+) -> CleanupReport {
     if snapshot.nodes.is_empty() {
         return CleanupReport::default();
     }
 
+    let rules = rule_set.rules();
     let nodes: &[FileNode] = &snapshot.nodes;
     let pool = &snapshot.string_pool;
     let mut matches: Vec<(u32, usize)> = Vec::new();
     let mut matched_set: HashSet<u32> = HashSet::new();
 
     // 1. Path rules: resolve well-known paths against the scanned snapshot root.
-    for (rule_idx, rule) in RULES.iter().enumerate() {
-        if let RuleMatcher::Path(raw) = rule.matcher
-            && let Some(expanded) = expand_rule_path(raw, ctx.home_dir.as_deref())
+    for (rule_idx, rule) in rules.iter().enumerate() {
+        if let DynamicRuleMatcher::Path(ref raw) = rule.matcher
+            && let Some(expanded) = expand_rule_path(raw.as_ref(), ctx.home_dir.as_deref())
             && let Some(node_idx) = resolve_rule_path_index(snapshot, &expanded)
             && nodes
                 .get(node_idx as usize)
@@ -538,35 +774,39 @@ pub fn analyze(snapshot: &FileArenaSnapshot, ctx: &CleanupContext) -> CleanupRep
     }
 
     // 2. Fingerprint rules: single top-down traversal from root 0.
-    let parent_marker_rules: Vec<(usize, &'static str, &'static str)> = RULES
+    let parent_marker_rules: Vec<(usize, &str, &str)> = rules
         .iter()
         .enumerate()
-        .filter_map(|(idx, rule)| match rule.matcher {
-            RuleMatcher::DirWithParentMarker { dir, marker } => Some((idx, dir, marker)),
+        .filter_map(|(idx, rule)| match &rule.matcher {
+            DynamicRuleMatcher::DirWithParentMarker { dir, marker } => {
+                Some((idx, dir.as_ref(), marker.as_ref()))
+            }
             _ => None,
         })
         .collect();
-    let parent_ext_rules: Vec<(usize, &'static str, &'static str)> = RULES
+    let parent_ext_rules: Vec<(usize, &str, &str)> = rules
         .iter()
         .enumerate()
-        .filter_map(|(idx, rule)| match rule.matcher {
-            RuleMatcher::DirWithParentExt { dir, ext } => Some((idx, dir, ext)),
+        .filter_map(|(idx, rule)| match &rule.matcher {
+            DynamicRuleMatcher::DirWithParentExt { dir, ext } => {
+                Some((idx, dir.as_ref(), ext.as_ref()))
+            }
             _ => None,
         })
         .collect();
-    let child_marker_rules: Vec<(usize, &'static str)> = RULES
+    let child_marker_rules: Vec<(usize, &str)> = rules
         .iter()
         .enumerate()
-        .filter_map(|(idx, rule)| match rule.matcher {
-            RuleMatcher::DirWithChildMarker { marker } => Some((idx, marker)),
+        .filter_map(|(idx, rule)| match &rule.matcher {
+            DynamicRuleMatcher::DirWithChildMarker { marker } => Some((idx, marker.as_ref())),
             _ => None,
         })
         .collect();
-    let exact_name_rules: Vec<(usize, &'static str)> = RULES
+    let exact_name_rules: Vec<(usize, &str)> = rules
         .iter()
         .enumerate()
-        .filter_map(|(idx, rule)| match rule.matcher {
-            RuleMatcher::DirExactName(dir) => Some((idx, dir)),
+        .filter_map(|(idx, rule)| match &rule.matcher {
+            DynamicRuleMatcher::DirExactName(dir) => Some((idx, dir.as_ref())),
             _ => None,
         })
         .collect();
@@ -664,7 +904,7 @@ pub fn analyze(snapshot: &FileArenaSnapshot, ctx: &CleanupContext) -> CleanupRep
             if node.size.max(effective_allocated) < MIN_FINDING_SIZE {
                 return None;
             }
-            let rule = &RULES[rule_idx];
+            let rule = rules[rule_idx].clone();
             let age = compute_age_days(node.modified_timestamp, ctx.now_unix);
             let score = effective_allocated as f64 * staleness_factor(age) * rule.tier.weight();
             Some(CleanupFinding {
@@ -681,7 +921,7 @@ pub fn analyze(snapshot: &FileArenaSnapshot, ctx: &CleanupContext) -> CleanupRep
     findings.sort_by(|a, b| {
         b.score
             .total_cmp(&a.score)
-            .then_with(|| a.rule.id.cmp(b.rule.id))
+            .then_with(|| a.rule.id.cmp(&b.rule.id))
     });
 
     let mut report = CleanupReport::default();
@@ -1006,5 +1246,43 @@ mod tests {
         let report = analyze(&tree.build(), &ctx);
         assert_eq!(report.findings.len(), 1);
         assert_eq!(report.findings[0].rule.id, "unreal-ddc");
+    }
+
+    #[test]
+    fn toml_rules_can_disable_builtin_and_add_custom_rules() {
+        let mut tree = TreeBuilder::new("/work");
+        let app = tree.dir(0, "demo", days_ago(15));
+        tree.file(app, "Cargo.toml", 256, days_ago(15));
+        let target = tree.dir(app, "target", days_ago(30));
+        tree.set_sizes(target, 50 * MIB, 50 * MIB);
+        let custom = tree.dir(app, ".my-custom-cache", days_ago(45));
+        tree.set_sizes(custom, 80 * MIB, 80 * MIB);
+
+        let toml_cfg = r#"
+            disabled = ["rust-target"]
+
+            [[rules]]
+            id = "custom-cache"
+            tier = "regenerable"
+            title = "Custom Build Cache"
+            restore_hint = "Rebuilt automatically"
+            match_exact_name = ".my-custom-cache"
+        "#;
+        let rule_set = CleanupRuleSet::from_toml_str(toml_cfg);
+        assert!(rule_set.is_ok());
+        if let Ok(rs) = rule_set {
+            let ctx = CleanupContext {
+                now_unix: NOW,
+                home_dir: None,
+            };
+            let report = analyze_with_rules(&tree.build(), &ctx, &rs);
+            assert_eq!(report.findings.len(), 1);
+            assert_eq!(report.findings[0].rule.id, "custom-cache");
+            assert_eq!(report.findings[0].rule.title, "Custom Build Cache");
+            assert_eq!(report.findings[0].allocated, 80 * MIB);
+        }
+
+        // Invalid TOML returns Err without panicking.
+        assert!(CleanupRuleSet::from_toml_str("[[rules\nbroken = ").is_err());
     }
 }

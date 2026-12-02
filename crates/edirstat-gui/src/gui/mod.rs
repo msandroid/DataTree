@@ -2275,6 +2275,10 @@ impl eframe::App for GuiApp {
                                 stats::treemap::TreemapStyle::Cushion,
                                 t!("treemap-style-cushion"),
                             ),
+                            (
+                                stats::treemap::TreemapStyle::CushionHq,
+                                std::borrow::Cow::Borrowed("Cushion (van Wijk)"),
+                            ),
                         ];
                         for (style, label) in styles {
                             let is_selected = self.treemap_style == style;

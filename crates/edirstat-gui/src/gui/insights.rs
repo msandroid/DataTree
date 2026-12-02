@@ -12,11 +12,14 @@ use std::{
 use eframe::egui;
 use prettier_bytes::ByteFormatter;
 
-use super::{GuiApp, theme};
+use super::GuiApp;
 use crate::{
     arena::{FileArenaSnapshot, clean_unc_path},
     cleanup::{self, CleanupContext, CleanupReport, CleanupTier},
-    diff::{self, DiffChangeKind, DiffOptions, DiffSortOrder, SnapshotDiffReport},
+    diff::{
+        self, DiffChangeKind, DiffOptions, DiffSortOrder, DiffTreemapAreaMode,
+        SnapshotDiffReport, build_diff_treemap_items,
+    },
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -45,6 +48,14 @@ pub struct VolumeBreakdown {
     pub free_bytes: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DiffViewMode {
+    #[default]
+    Table,
+    Treemap,
+    Split,
+}
+
 #[derive(Default)]
 pub struct DiffUiState {
     pub baseline_path: Option<PathBuf>,
@@ -54,6 +65,8 @@ pub struct DiffUiState {
     pub include_dirs: bool,
     pub include_files: bool,
     pub sort: DiffSortOrder,
+    pub view_mode: DiffViewMode,
+    pub area_mode: DiffTreemapAreaMode,
 }
 
 #[derive(Default)]
@@ -78,6 +91,8 @@ impl InsightsState {
                 include_dirs: true,
                 include_files: true,
                 sort: DiffSortOrder::LargestGrowth,
+                view_mode: DiffViewMode::Table,
+                area_mode: DiffTreemapAreaMode::DeltaMagnitude,
             },
             volume_cache_ptr: 0,
             volume_breakdown: None,
@@ -280,7 +295,7 @@ impl GuiApp {
 
         let row_height = 24.0;
         let mut focus_target: Option<u32> = None;
-        let mut copy_cmd: Option<&'static str> = None;
+        let mut copy_cmd: Option<String> = None;
 
         egui::ScrollArea::both()
             .id_salt("cleanups_scroll_area")
@@ -318,8 +333,8 @@ impl GuiApp {
                                 } else {
                                     ui.add_space(20.0);
                                 }
-                                ui.label(finding.rule.title)
-                                    .on_hover_text(finding.rule.restore_hint);
+                                ui.label(finding.rule.title.as_ref())
+                                    .on_hover_text(finding.rule.restore_hint.as_ref());
                             });
 
                             if cols[1]
@@ -341,15 +356,15 @@ impl GuiApp {
                                 .map_or_else(|| "recent".to_string(), |d| format!("{d} d"));
                             cols[3].label(age_text);
 
-                            if let Some(cmd) = finding.rule.command {
+                            if let Some(cmd) = finding.rule.command.as_deref() {
                                 cols[4].horizontal(|ui| {
                                     if ui.small_button("Copy Cmd").clicked() {
-                                        copy_cmd = Some(cmd);
+                                        copy_cmd = Some(cmd.to_owned());
                                     }
                                     ui.monospace(cmd);
                                 });
                             } else {
-                                cols[4].weak(finding.rule.restore_hint);
+                                cols[4].weak(finding.rule.restore_hint.as_ref());
                             }
                         });
                     });
@@ -357,7 +372,7 @@ impl GuiApp {
             });
 
         if let Some(cmd) = copy_cmd {
-            ui.ctx().copy_text(cmd.to_string());
+            ui.ctx().copy_text(cmd.clone());
             super::toast_info(format!("Copied command: {cmd}"));
         }
         if let Some(idx) = focus_target {
@@ -517,6 +532,29 @@ impl GuiApp {
             {
                 invalidate = true;
             }
+            ui.separator();
+            ui.label("View:");
+            ui.selectable_value(&mut self.insights.diff.view_mode, DiffViewMode::Table, "Table");
+            ui.selectable_value(
+                &mut self.insights.diff.view_mode,
+                DiffViewMode::Treemap,
+                "Diff Treemap",
+            );
+            ui.selectable_value(&mut self.insights.diff.view_mode, DiffViewMode::Split, "Split");
+            if self.insights.diff.view_mode != DiffViewMode::Table {
+                ui.separator();
+                ui.label("Area:");
+                ui.selectable_value(
+                    &mut self.insights.diff.area_mode,
+                    DiffTreemapAreaMode::DeltaMagnitude,
+                    "|Delta|",
+                );
+                ui.selectable_value(
+                    &mut self.insights.diff.area_mode,
+                    DiffTreemapAreaMode::CurrentFootprint,
+                    "Footprint",
+                );
+            }
         });
         ui.separator();
 
@@ -535,73 +573,95 @@ impl GuiApp {
             return;
         }
 
-        ui.columns(5, |cols| {
-            cols[0].strong("Change");
-            cols[1].strong("Relative Path");
-            cols[2].strong("Delta Allocated");
-            cols[3].strong("Current Allocated");
-            cols[4].strong("Baseline Allocated");
-        });
-        ui.separator();
-
-        let entries_len = report.entries.len();
-        let row_height = 22.0;
         let mut focus_target: Option<u32> = None;
+        let view_mode = self.insights.diff.view_mode;
+        let area_mode = self.insights.diff.area_mode;
 
-        egui::ScrollArea::both()
-            .id_salt("diff_scroll_area")
-            .auto_shrink([false, false])
-            .show_rows(ui, row_height, entries_len, |ui, row_range| {
-                let Some(ref rep) = self.insights.diff.report else {
-                    return;
-                };
-                for row in row_range {
-                    let entry = &rep.entries[row];
-                    let color = match entry.kind {
-                        DiffChangeKind::Added | DiffChangeKind::Grew => {
-                            theme::COLOR_DUPLICATE_ORANGE
-                        }
-                        DiffChangeKind::Removed | DiffChangeKind::Shrank => {
-                            theme::COLOR_SCAN_COMPLETE
-                        }
-                    };
-                    let badge = match entry.kind {
-                        DiffChangeKind::Added => "NEW",
-                        DiffChangeKind::Removed => "REMOVED",
-                        DiffChangeKind::Grew => "GREW",
-                        DiffChangeKind::Shrank => "SHRANK",
-                    };
-                    let kind_tag = if entry.is_dir { "[Dir]" } else { "[File]" };
+        if view_mode == DiffViewMode::Treemap || view_mode == DiffViewMode::Split {
+            render_diff_legend(ui);
+            let avail = ui.available_size();
+            let tm_height = if view_mode == DiffViewMode::Split {
+                (avail.y * 0.45).clamp(160.0, 420.0)
+            } else {
+                avail.y.max(180.0)
+            };
+            let (tm_rect, tm_response) = ui.allocate_exact_size(
+                egui::vec2((avail.x - 4.0).max(1.0), tm_height),
+                egui::Sense::click(),
+            );
+            if let Some(clicked_idx) =
+                render_diff_treemap_canvas(ui, tm_rect, &tm_response, report, area_mode)
+            {
+                focus_target = Some(clicked_idx);
+            }
+            if view_mode == DiffViewMode::Split {
+                ui.separator();
+            }
+        }
 
-                    ui.horizontal(|ui| {
-                        ui.set_min_height(row_height);
-                        ui.columns(5, |cols| {
-                            cols[0].colored_label(color, format!("{badge} {kind_tag}"));
-                            if let Some(node_idx) = entry.new_node_index {
-                                if cols[1]
-                                    .selectable_label(false, &entry.rel_path)
-                                    .on_hover_text(&entry.full_path)
-                                    .clicked()
-                                {
-                                    focus_target = Some(node_idx);
-                                }
-                            } else {
-                                cols[1]
-                                    .weak(&entry.rel_path)
-                                    .on_hover_text(&entry.full_path);
-                            }
-                            cols[2]
-                                .colored_label(color, format_signed_bytes(entry.delta_allocated));
-                            cols[3].label(
-                                ByteFormatter::new().format(entry.new_allocated).to_string(),
-                            );
-                            cols[4].label(
-                                ByteFormatter::new().format(entry.old_allocated).to_string(),
-                            );
-                        });
-                    });
-                }
+        if view_mode == DiffViewMode::Table || view_mode == DiffViewMode::Split {
+            ui.columns(5, |cols| {
+                cols[0].strong("Change");
+                cols[1].strong("Relative Path");
+                cols[2].strong("Delta Allocated");
+                cols[3].strong("Current Allocated");
+                cols[4].strong("Baseline Allocated");
             });
+            ui.separator();
+
+            let entries_len = report.entries.len();
+            let row_height = 22.0;
+
+            egui::ScrollArea::both()
+                .id_salt("diff_scroll_area")
+                .auto_shrink([false, false])
+                .show_rows(ui, row_height, entries_len, |ui, row_range| {
+                    let Some(ref rep) = self.insights.diff.report else {
+                        return;
+                    };
+                    for row in row_range {
+                        let entry = &rep.entries[row];
+                        let color = diff_kind_color(entry.kind);
+                        let badge = match entry.kind {
+                            DiffChangeKind::Added => "NEW",
+                            DiffChangeKind::Removed => "REMOVED",
+                            DiffChangeKind::Grew => "GREW",
+                            DiffChangeKind::Shrank => "SHRANK",
+                        };
+                        let kind_tag = if entry.is_dir { "[Dir]" } else { "[File]" };
+
+                        ui.horizontal(|ui| {
+                            ui.set_min_height(row_height);
+                            ui.columns(5, |cols| {
+                                cols[0].colored_label(color, format!("{badge} {kind_tag}"));
+                                if let Some(node_idx) = entry.new_node_index {
+                                    if cols[1]
+                                        .selectable_label(false, &entry.rel_path)
+                                        .on_hover_text(&entry.full_path)
+                                        .clicked()
+                                    {
+                                        focus_target = Some(node_idx);
+                                    }
+                                } else {
+                                    cols[1]
+                                        .weak(&entry.rel_path)
+                                        .on_hover_text(&entry.full_path);
+                                }
+                                cols[2].colored_label(
+                                    color,
+                                    format_signed_bytes(entry.delta_allocated),
+                                );
+                                cols[3].label(
+                                    ByteFormatter::new().format(entry.new_allocated).to_string(),
+                                );
+                                cols[4].label(
+                                    ByteFormatter::new().format(entry.old_allocated).to_string(),
+                                );
+                            });
+                        });
+                    }
+                });
+        }
 
         if let Some(idx) = focus_target {
             self.focus_tree_node(snapshot, idx);
@@ -813,4 +873,330 @@ fn compute_volume_breakdown(snapshot: &FileArenaSnapshot) -> Option<VolumeBreakd
         unaccounted_bytes: unaccounted,
         free_bytes: matched.available_bytes,
     })
+}
+
+/// 4-color semantic palette for Snapshot Diff (Added / Grew / Shrank / Removed).
+#[must_use]
+pub(crate) const fn diff_kind_color(kind: DiffChangeKind) -> egui::Color32 {
+    match kind {
+        DiffChangeKind::Added => egui::Color32::from_rgb(46, 178, 102),
+        DiffChangeKind::Grew => egui::Color32::from_rgb(230, 145, 38),
+        DiffChangeKind::Shrank => egui::Color32::from_rgb(45, 165, 220),
+        DiffChangeKind::Removed => egui::Color32::from_rgb(215, 72, 82),
+    }
+}
+
+fn render_diff_legend(ui: &mut egui::Ui) {
+    ui.horizontal(|ui| {
+        for (kind, label) in [
+            (DiffChangeKind::Added, "Added"),
+            (DiffChangeKind::Grew, "Grew"),
+            (DiffChangeKind::Shrank, "Shrank"),
+            (DiffChangeKind::Removed, "Removed"),
+        ] {
+            let color = diff_kind_color(kind);
+            let (swatch, _) =
+                ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+            ui.painter().rect_filled(swatch, 2.0, color);
+            ui.label(label);
+            ui.add_space(8.0);
+        }
+    });
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DiffTreemapRect {
+    rect: egui::Rect,
+    entry_idx: usize,
+    kind: DiffChangeKind,
+    new_node_index: Option<u32>,
+}
+
+fn squarify_diff_items(
+    items: &[diff::DiffTreemapItem],
+    bounds: egui::Rect,
+) -> Vec<DiffTreemapRect> {
+    let mut out = Vec::with_capacity(items.len());
+    if items.is_empty() || bounds.width() < 1.0 || bounds.height() < 1.0 {
+        return out;
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    let total_weight: f64 = items.iter().map(|it| it.weight as f64).sum();
+    if total_weight <= 0.0 {
+        return out;
+    }
+
+    let total_area = f64::from(bounds.width()) * f64::from(bounds.height());
+    let areas: Vec<f64> = items
+        .iter()
+        .map(|it| {
+            #[allow(clippy::cast_precision_loss)]
+            let w = it.weight as f64;
+            (w / total_weight) * total_area
+        })
+        .collect();
+
+    let mut rem = bounds;
+    let mut start = 0usize;
+    while start < items.len() {
+        let short_side = f64::from(rem.width().min(rem.height()));
+        if short_side <= 0.5 {
+            break;
+        }
+        let mut end = start + 1;
+        let mut best_ratio = diff_worst_ratio(&areas[start..end], short_side);
+        while end < items.len() {
+            let candidate = diff_worst_ratio(&areas[start..=end], short_side);
+            if candidate <= best_ratio {
+                best_ratio = candidate;
+                end += 1;
+            } else {
+                break;
+            }
+        }
+
+        let row_sum: f64 = areas[start..end].iter().sum();
+        let vertical = rem.width() >= rem.height();
+        if vertical {
+            let avail_h = f64::from(rem.height());
+            let thickness = if avail_h > 0.0 {
+                (row_sum / avail_h) as f32
+            } else {
+                0.0
+            };
+            let mut cursor_y = rem.min.y;
+            for idx in start..end {
+                let item_h = if row_sum > 0.0 {
+                    (avail_h * (areas[idx] / row_sum)) as f32
+                } else {
+                    0.0
+                };
+                let cell = egui::Rect::from_min_max(
+                    egui::pos2(rem.min.x, cursor_y),
+                    egui::pos2(
+                        (rem.min.x + thickness).min(rem.max.x),
+                        (cursor_y + item_h).min(rem.max.y),
+                    ),
+                );
+                if cell.width() >= 1.0 && cell.height() >= 1.0 {
+                    out.push(DiffTreemapRect {
+                        rect: cell,
+                        entry_idx: items[idx].entry_idx,
+                        kind: items[idx].kind,
+                        new_node_index: items[idx].new_node_index,
+                    });
+                }
+                cursor_y += item_h;
+            }
+            rem.min.x = (rem.min.x + thickness).min(rem.max.x);
+        } else {
+            let avail_w = f64::from(rem.width());
+            let thickness = if avail_w > 0.0 {
+                (row_sum / avail_w) as f32
+            } else {
+                0.0
+            };
+            let mut cursor_x = rem.min.x;
+            for idx in start..end {
+                let item_w = if row_sum > 0.0 {
+                    (avail_w * (areas[idx] / row_sum)) as f32
+                } else {
+                    0.0
+                };
+                let cell = egui::Rect::from_min_max(
+                    egui::pos2(cursor_x, rem.min.y),
+                    egui::pos2(
+                        (cursor_x + item_w).min(rem.max.x),
+                        (rem.min.y + thickness).min(rem.max.y),
+                    ),
+                );
+                if cell.width() >= 1.0 && cell.height() >= 1.0 {
+                    out.push(DiffTreemapRect {
+                        rect: cell,
+                        entry_idx: items[idx].entry_idx,
+                        kind: items[idx].kind,
+                        new_node_index: items[idx].new_node_index,
+                    });
+                }
+                cursor_x += item_w;
+            }
+            rem.min.y = (rem.min.y + thickness).min(rem.max.y);
+        }
+
+        start = end;
+    }
+
+    out
+}
+
+fn diff_worst_ratio(row: &[f64], side: f64) -> f64 {
+    let sum: f64 = row.iter().sum();
+    if sum <= 0.0 || side <= 0.0 {
+        return f64::MAX;
+    }
+    let s2 = side * side;
+    let sum2 = sum * sum;
+    let mut worst = 0.0f64;
+    for &a in row {
+        if a <= 0.0 {
+            continue;
+        }
+        let r = ((s2 * a) / sum2).max(sum2 / (s2 * a));
+        if r > worst {
+            worst = r;
+        }
+    }
+    worst
+}
+
+fn render_diff_treemap_canvas(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    response: &egui::Response,
+    report: &SnapshotDiffReport,
+    area_mode: DiffTreemapAreaMode,
+) -> Option<u32> {
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 0.0, egui::Color32::from_rgb(18, 20, 24));
+
+    let items = build_diff_treemap_items(report, area_mode, 2000);
+    let blocks = squarify_diff_items(&items, rect);
+    let hover_pos = response.hover_pos();
+    let mut hovered: Option<DiffTreemapRect> = None;
+
+    for b in &blocks {
+        let base = diff_kind_color(b.kind);
+        let fill_rect = if b.rect.width() > 2.0 && b.rect.height() > 2.0 {
+            b.rect.shrink(0.5)
+        } else {
+            b.rect
+        };
+        painter.rect_filled(fill_rect, 1.0, base);
+        painter.rect_stroke(
+            fill_rect,
+            1.0,
+            egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(0, 0, 0, 90)),
+            egui::StrokeKind::Inside,
+        );
+
+        // Inline label for sufficiently large blocks.
+        if fill_rect.width() >= 76.0 && fill_rect.height() >= 22.0 {
+            let entry = &report.entries[b.entry_idx];
+            let leaf_name = entry
+                .rel_path
+                .rsplit('/')
+                .next()
+                .unwrap_or(&entry.rel_path);
+            let label = format!("{leaf_name} ({})", format_signed_bytes(entry.delta_allocated));
+            painter.text(
+                fill_rect.left_top() + egui::vec2(4.0, 3.0),
+                egui::Align2::LEFT_TOP,
+                label,
+                egui::FontId::proportional(11.0),
+                egui::Color32::from_rgb(15, 17, 20),
+            );
+        }
+
+        if let Some(pos) = hover_pos
+            && b.rect.contains(pos)
+        {
+            hovered = Some(*b);
+        }
+    }
+
+    if let Some(h) = hovered {
+        painter.rect_stroke(
+            h.rect,
+            1.0,
+            egui::Stroke::new(2.0, egui::Color32::WHITE),
+            egui::StrokeKind::Inside,
+        );
+        let entry = &report.entries[h.entry_idx];
+        let kind_label = match entry.kind {
+            DiffChangeKind::Added => "Added",
+            DiffChangeKind::Grew => "Grew",
+            DiffChangeKind::Shrank => "Shrank",
+            DiffChangeKind::Removed => "Removed",
+        };
+        egui::Tooltip::always_open(
+            ui.ctx().clone(),
+            ui.layer_id(),
+            egui::Id::new("diff_treemap_tooltip"),
+            egui::PopupAnchor::Pointer,
+        )
+        .show(|ui| {
+            ui.strong(format!("[{kind_label}] {}", entry.rel_path));
+            ui.label(format!(
+                "Delta: {}  ({} -> {})",
+                format_signed_bytes(entry.delta_allocated),
+                ByteFormatter::new().format(entry.old_allocated),
+                ByteFormatter::new().format(entry.new_allocated),
+            ));
+            if entry.new_node_index.is_some() {
+                ui.weak("Click to focus in Explorer");
+            }
+        });
+
+        if response.clicked() {
+            return h.new_node_index;
+        }
+    }
+
+    None
+}
+
+#[cfg(test)]
+mod diff_treemap_tests {
+    use super::*;
+
+    #[test]
+    fn test_squarify_diff_items_produces_bounded_rects() {
+        let items = vec![
+            diff::DiffTreemapItem {
+                entry_idx: 0,
+                kind: DiffChangeKind::Added,
+                weight: 4000,
+                new_node_index: Some(1),
+            },
+            diff::DiffTreemapItem {
+                entry_idx: 1,
+                kind: DiffChangeKind::Grew,
+                weight: 2000,
+                new_node_index: Some(2),
+            },
+            diff::DiffTreemapItem {
+                entry_idx: 2,
+                kind: DiffChangeKind::Shrank,
+                weight: 1000,
+                new_node_index: Some(3),
+            },
+            diff::DiffTreemapItem {
+                entry_idx: 3,
+                kind: DiffChangeKind::Removed,
+                weight: 500,
+                new_node_index: None,
+            },
+        ];
+        let bounds = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(800.0, 400.0));
+        let rects = squarify_diff_items(&items, bounds);
+        assert_eq!(rects.len(), 4);
+        for r in &rects {
+            assert!(r.rect.min.x >= bounds.min.x - 0.1);
+            assert!(r.rect.max.x <= bounds.max.x + 0.1);
+            assert!(r.rect.min.y >= bounds.min.y - 0.1);
+            assert!(r.rect.max.y <= bounds.max.y + 0.1);
+        }
+        // Distinct 4-color palette
+        let colors: HashSet<_> = [
+            DiffChangeKind::Added,
+            DiffChangeKind::Grew,
+            DiffChangeKind::Shrank,
+            DiffChangeKind::Removed,
+        ]
+        .into_iter()
+        .map(diff_kind_color)
+        .collect();
+        assert_eq!(colors.len(), 4);
+    }
 }

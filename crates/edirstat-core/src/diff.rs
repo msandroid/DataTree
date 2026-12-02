@@ -126,6 +126,93 @@ pub struct SnapshotDiffReport {
     pub entries: Vec<DiffEntry>,
 }
 
+/// Area sizing mode for the 4-color Snapshot Diff treemap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DiffTreemapAreaMode {
+    /// Block area proportional to `|delta_allocated|` (highlights largest movers).
+    #[default]
+    DeltaMagnitude,
+    /// Block area proportional to current footprint (or baseline footprint for removed items).
+    CurrentFootprint,
+}
+
+/// One leaf-most changed item prepared for 4-color Snapshot Diff treemap layout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffTreemapItem {
+    /// Index into `SnapshotDiffReport::entries`.
+    pub entry_idx: usize,
+    pub kind: DiffChangeKind,
+    pub weight: u64,
+    pub new_node_index: Option<u32>,
+}
+
+/// Extracts non-overlapping changed entries from `report` for 4-color treemap display.
+///
+/// Any directory that has a more specific descendant entry in `report` is skipped
+/// so parent directory totals do not double-count their children's areas.
+#[must_use]
+pub fn build_diff_treemap_items(
+    report: &SnapshotDiffReport,
+    mode: DiffTreemapAreaMode,
+    max_items: usize,
+) -> Vec<DiffTreemapItem> {
+    if report.entries.is_empty() || max_items == 0 {
+        return Vec::new();
+    }
+
+    // Collect every parent directory prefix that has a descendant in `report`.
+    let mut dirs_with_children: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    for entry in &report.entries {
+        let mut path = entry.rel_path.as_str();
+        while let Some(slash) = path.rfind('/') {
+            path = &path[..slash];
+            if !path.is_empty() && !dirs_with_children.insert(path.to_ascii_lowercase()) {
+                break;
+            }
+        }
+    }
+
+    let mut items: Vec<DiffTreemapItem> = report
+        .entries
+        .iter()
+        .enumerate()
+        .filter_map(|(entry_idx, entry)| {
+            if entry.is_dir
+                && dirs_with_children.contains(&entry.rel_path.to_ascii_lowercase())
+            {
+                return None;
+            }
+            let weight = match mode {
+                DiffTreemapAreaMode::DeltaMagnitude => entry.delta_allocated.unsigned_abs(),
+                DiffTreemapAreaMode::CurrentFootprint => match entry.kind {
+                    DiffChangeKind::Removed => entry.old_allocated.max(entry.old_size),
+                    _ => entry.new_allocated.max(entry.new_size),
+                },
+            };
+            if weight == 0 {
+                return None;
+            }
+            Some(DiffTreemapItem {
+                entry_idx,
+                kind: entry.kind,
+                weight,
+                new_node_index: entry.new_node_index,
+            })
+        })
+        .collect();
+
+    items.sort_by(|a, b| {
+        b.weight
+            .cmp(&a.weight)
+            .then_with(|| a.entry_idx.cmp(&b.entry_idx))
+    });
+    if items.len() > max_items {
+        items.truncate(max_items);
+    }
+    items
+}
+
 #[derive(Clone)]
 struct IndexedNode {
     idx: u32,
@@ -507,5 +594,47 @@ mod tests {
         assert_eq!(report.entries[2].rel_path, "old.log");
         assert_eq!(report.entries[2].kind, DiffChangeKind::Removed);
         assert_eq!(report.entries[2].delta_allocated, -512);
+    }
+
+    #[test]
+    fn test_build_diff_treemap_items_skips_parent_dirs_and_classifies_four_kinds() {
+        let old_snap = build_snapshot(
+            "C:\\Work",
+            &[
+                ("src", true, Some(0), 2000, 2048),
+                ("big.rs", false, Some(1), 1500, 1536),
+                ("shrink.rs", false, Some(1), 500, 512),
+                ("gone.tmp", false, Some(0), 800, 1024),
+            ],
+        );
+        let new_snap = build_snapshot(
+            "C:\\Work",
+            &[
+                ("src", true, Some(0), 4200, 4608),
+                ("big.rs", false, Some(1), 4000, 4096),
+                ("shrink.rs", false, Some(1), 200, 512 - 256),
+                ("added.bin", false, Some(0), 3000, 3072),
+            ],
+        );
+
+        let report = diff_snapshots(&old_snap, &new_snap, &DiffOptions::default());
+        let items = build_diff_treemap_items(&report, DiffTreemapAreaMode::DeltaMagnitude, 100);
+
+        // Parent dir "src" must be excluded because its child files are present.
+        assert!(
+            !items
+                .iter()
+                .any(|it| report.entries[it.entry_idx].rel_path == "src"),
+            "Parent directory should not double-count descendant file areas"
+        );
+        assert_eq!(items.len(), 4);
+        assert!(items.iter().any(|i| i.kind == DiffChangeKind::Added));
+        assert!(items.iter().any(|i| i.kind == DiffChangeKind::Grew));
+        assert!(items.iter().any(|i| i.kind == DiffChangeKind::Shrank));
+        assert!(items.iter().any(|i| i.kind == DiffChangeKind::Removed));
+        // Descending weight order: added.bin (+3072), big.rs (+2560), gone.tmp (-1024), shrink.rs (-256)
+        assert_eq!(report.entries[items[0].entry_idx].rel_path, "added.bin");
+        assert_eq!(items[0].weight, 3072);
+        assert_eq!(items[3].weight, 256);
     }
 }
