@@ -95,6 +95,57 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Suggest build-artifact and developer-cache cleanups
+    Cleanups {
+        #[arg(long, short = 'p')]
+        path: PathBuf,
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value_t = 0)]
+        offset: u32,
+        #[arg(long)]
+        limit: Option<u32>,
+        #[arg(long, short = 'x')]
+        same_filesystem: bool,
+    },
+    /// Compare a baseline snapshot against a live directory or target snapshot
+    Diff {
+        #[arg(long)]
+        baseline: PathBuf,
+        #[arg(long, short = 'p')]
+        path: PathBuf,
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value_t = 0)]
+        offset: u32,
+        #[arg(long)]
+        limit: Option<u32>,
+        #[arg(long)]
+        dirs_only: bool,
+        #[arg(long)]
+        files_only: bool,
+        #[arg(long)]
+        min_delta: Option<u64>,
+        #[arg(long, default_value = "growth")]
+        sort: String,
+        #[arg(long, short = 'x')]
+        same_filesystem: bool,
+    },
+    /// Find exact duplicate files (3-phase BLAKE3, skips dataless cloud files)
+    Duplicates {
+        #[arg(long, short = 'p')]
+        path: PathBuf,
+        #[arg(long)]
+        min_size: Option<u64>,
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value_t = 0)]
+        offset: u32,
+        #[arg(long)]
+        limit: Option<u32>,
+        #[arg(long, short = 'x')]
+        same_filesystem: bool,
+    },
     /// Export CSV
     Export {
         #[arg(long, short = 'p')]
@@ -160,6 +211,21 @@ fn print_result<T: serde::Serialize>(value: Result<T, ApiError>, _json: bool) ->
             1
         }
     }
+}
+
+fn is_snapshot_file(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("edst") || ext.eq_ignore_ascii_case("zst"))
+}
+
+fn load_or_scan_session(path: &Path, same_filesystem: bool) -> Result<Session, ApiError> {
+    let mut session = Session::new();
+    if is_snapshot_file(path) {
+        session.load_snapshot_file(path)?;
+    } else {
+        session.scan(path, same_filesystem)?;
+    }
+    Ok(session)
 }
 
 fn scan_session(path: &Path, same_filesystem: bool) -> Result<Session, ApiError> {
@@ -246,6 +312,74 @@ pub fn run() -> anyhow::Result<i32> {
             Ok(print_result(session.summary(), json))
         }
         Some(Command::Volumes { json }) => Ok(print_result(Ok(Session::list_volumes()), json)),
+        Some(Command::Cleanups {
+            path,
+            json,
+            offset,
+            limit,
+            same_filesystem,
+        }) => {
+            let session = load_or_scan_session(&path, same_filesystem)?;
+            Ok(print_result(session.suggest_cleanups(offset, limit), json))
+        }
+        Some(Command::Diff {
+            baseline,
+            path,
+            json,
+            offset,
+            limit,
+            dirs_only,
+            files_only,
+            min_delta,
+            sort,
+            same_filesystem,
+        }) => {
+            if is_snapshot_file(&path) {
+                let session = Session::new();
+                Ok(print_result(
+                    session.diff_snapshots(
+                        &baseline,
+                        Some(&path),
+                        offset,
+                        limit,
+                        dirs_only,
+                        files_only,
+                        min_delta,
+                        Some(&sort),
+                    ),
+                    json,
+                ))
+            } else {
+                let session = scan_session(&path, same_filesystem)?;
+                Ok(print_result(
+                    session.diff_snapshots(
+                        &baseline,
+                        None,
+                        offset,
+                        limit,
+                        dirs_only,
+                        files_only,
+                        min_delta,
+                        Some(&sort),
+                    ),
+                    json,
+                ))
+            }
+        }
+        Some(Command::Duplicates {
+            path,
+            min_size,
+            json,
+            offset,
+            limit,
+            same_filesystem,
+        }) => {
+            let session = load_or_scan_session(&path, same_filesystem)?;
+            Ok(print_result(
+                session.find_duplicates(min_size, offset, limit),
+                json,
+            ))
+        }
         Some(Command::Export {
             path,
             out,

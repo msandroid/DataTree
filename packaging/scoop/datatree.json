@@ -1,0 +1,34 @@
+{
+  "version": "2.4.0",
+  "description": "Fast Windows-first disk usage analyzer with interactive treemap GUI, allocated size tracking, and AI MCP server.",
+  "homepage": "https://github.com/msandroid/DataTree",
+  "license": "MIT",
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/msandroid/DataTree/releases/download/v2.4.0/datatree-2.4.0-windows-portable-x86_64.zip",
+      "hash": "650f40629ceb17ee1ecf1fb5b0cf50395e8bab49017b09f54b63e02e4e0d4fb2"
+    }
+  },
+  "bin": [
+    "datatree.exe",
+    "edirstat.exe",
+    "datatree-mcp.exe"
+  ],
+  "shortcuts": [
+    [
+      "datatree.exe",
+      "DataTree"
+    ]
+  ],
+  "checkver": "github",
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": "https://github.com/msandroid/DataTree/releases/download/v$version/datatree-$version-windows-portable-x86_64.zip",
+        "hash": {
+          "url": "$baseurl/SHA256SUMS.txt"
+        }
+      }
+    }
+  }
+}

@@ -20,10 +20,13 @@ DataTree is a local disk usage analyzer. Prefer MCP tools from the `datatree` se
 4. `children` — paginated (`limit` default 50, max 200). `sort`: `allocated` (default), `size`, `name`.
 5. `search` — same filter language as the GUI.
 6. `top` — largest N files and/or directories (never the full tree).
-7. `path_info`, `summary`, `extensions`.
-8. `load_snapshot` / `save_snapshot` — `.edst` / `.edst.zst`.
-9. `export_csv`.
-10. `open_gui` — open the human GUI on a path or the current snapshot.
+7. `path_info`, `summary` (includes volume `volume_free_bytes` and `volume_unaccounted_bytes` on root mounts), `extensions`.
+8. `suggest_cleanups` — build artifacts and caches (`target/`, `node_modules/`, `.venv`, `uv`/`pip`/`npm`/`Cargo`/`HuggingFace` caches) with allocated byte totals and restore hints.
+9. `diff_snapshots` — compare a baseline `.edst`/`.edst.zst` snapshot against a target snapshot or the active scan to inspect folder/file growth.
+10. `find_duplicates` — 3-phase BLAKE3 duplicate group finder (skips unhydrated OneDrive/cloud placeholders and deduplicates hardlinks).
+11. `load_snapshot` / `save_snapshot` — `.edst` / `.edst.zst`.
+12. `export_csv`.
+13. `open_gui` — open the human GUI on a path or the current snapshot.
 
 CLI fallback (same JSON):
 

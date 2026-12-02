@@ -115,6 +115,48 @@ struct OpenGuiParams {
     path: Option<String>,
 }
 
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+struct CleanupsParams {
+    #[serde(default)]
+    offset: u32,
+    #[serde(default)]
+    limit: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct DiffSnapshotsParams {
+    /// Path to the older baseline `.edst` or `.edst.zst` snapshot file.
+    baseline_path: String,
+    /// Optional path to the newer `.edst` or `.edst.zst` snapshot file; defaults to the currently loaded session snapshot.
+    #[serde(default)]
+    target_path: Option<String>,
+    #[serde(default)]
+    offset: u32,
+    #[serde(default)]
+    limit: Option<u32>,
+    #[serde(default)]
+    dirs_only: bool,
+    #[serde(default)]
+    files_only: bool,
+    /// Minimum absolute byte delta to report (default: 1).
+    #[serde(default)]
+    min_delta: Option<u64>,
+    /// `growth` (default), `shrink`, or `abs`.
+    #[serde(default)]
+    sort: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+struct DuplicatesParams {
+    /// Minimum file size in bytes to consider (default: 1048576 = 1 MiB).
+    #[serde(default)]
+    min_size: Option<u64>,
+    #[serde(default)]
+    offset: u32,
+    #[serde(default)]
+    limit: Option<u32>,
+}
+
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct PlanDeleteParams {
     paths: Vec<String>,
@@ -133,38 +175,84 @@ struct ConfirmDeleteParams {
 
 #[tool_router]
 impl DataTreeMcp {
-    #[tool(description = "List mounted disks/volumes with size and filesystem type.")]
+    #[tool(
+        description = "List mounted disks/volumes with size and filesystem type.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
     fn list_volumes(&self) -> String {
         ok_or_err(Ok(Session::list_volumes()))
     }
 
     #[tool(
-        description = "Scan a directory. Returns a summary only (engine, files, dirs, size, allocated). Does not dump the tree."
+        description = "Scan a directory. Returns a summary only (engine, files, dirs, size, allocated, plus volume free/unaccounted bytes on root mounts). Does not dump the tree.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     fn scan(&self, Parameters(params): Parameters<ScanParams>) -> String {
         let mut session = self.session.lock();
         ok_or_err(session.scan(std::path::Path::new(&params.path), params.same_filesystem))
     }
 
-    #[tool(description = "Return live scan progress (engine, files, dirs, bytes).")]
+    #[tool(
+        description = "Return live scan progress (engine, files, dirs, bytes).",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
     fn scan_status(&self) -> String {
         let session = self.session.lock();
         ok_or_err(Ok(session.scan_status()))
     }
 
-    #[tool(description = "Request cancellation of an in-progress scan.")]
+    #[tool(
+        description = "Request cancellation of an in-progress scan.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
     fn cancel_scan(&self) -> String {
         self.session.lock().cancel_scan();
         "{\"cancelled\":true}".to_owned()
     }
 
-    #[tool(description = "Load a DataTree/eDirStat snapshot file (.edst or .edst.zst).")]
+    #[tool(
+        description = "Load a DataTree/eDirStat snapshot file (.edst or .edst.zst).",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
     fn load_snapshot(&self, Parameters(params): Parameters<PathParams>) -> String {
         let mut session = self.session.lock();
         ok_or_err(session.load_snapshot_file(std::path::Path::new(&params.path)))
     }
 
-    #[tool(description = "Save the current snapshot to an .edst / .edst.zst file.")]
+    #[tool(
+        description = "Save the current snapshot to an .edst / .edst.zst file.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
     fn save_snapshot(&self, Parameters(params): Parameters<SaveSnapshotParams>) -> String {
         let session = self.session.lock();
         match session.save_snapshot_file(std::path::Path::new(&params.path), !params.no_compression)
@@ -174,19 +262,43 @@ impl DataTreeMcp {
         }
     }
 
-    #[tool(description = "Summary of the current snapshot: path, engine, totals.")]
+    #[tool(
+        description = "Summary of the current snapshot: path, engine, totals, and volume breakdown when scanning a mount root.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
     fn summary(&self) -> String {
         let session = self.session.lock();
         ok_or_err(session.summary())
     }
 
-    #[tool(description = "Details for one path in the current snapshot.")]
+    #[tool(
+        description = "Details for one path in the current snapshot.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
     fn path_info(&self, Parameters(params): Parameters<PathParams>) -> String {
         let session = self.session.lock();
         ok_or_err(session.path_info(&params.path))
     }
 
-    #[tool(description = "List immediate children of a path. Paginated. sort=allocated|size|name.")]
+    #[tool(
+        description = "List immediate children of a path. Paginated. sort=allocated|size|name.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
     fn children(&self, Parameters(params): Parameters<ChildrenParams>) -> String {
         let session = self.session.lock();
         ok_or_err(session.children(
@@ -198,7 +310,13 @@ impl DataTreeMcp {
     }
 
     #[tool(
-        description = "Search the snapshot with DataTree filter syntax: name, *.iso, <100m, a>=1g. Paginated."
+        description = "Search the snapshot with DataTree filter syntax: name, *.iso, <100m, a>=1g. Paginated.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     fn search(&self, Parameters(params): Parameters<SearchParams>) -> String {
         let session = self.session.lock();
@@ -211,7 +329,15 @@ impl DataTreeMcp {
         ))
     }
 
-    #[tool(description = "Largest files and/or directories in the snapshot (never the full tree).")]
+    #[tool(
+        description = "Largest files and/or directories in the snapshot (never the full tree).",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
     fn top(&self, Parameters(params): Parameters<TopParams>) -> String {
         let session = self.session.lock();
         ok_or_err(session.top(
@@ -222,13 +348,80 @@ impl DataTreeMcp {
         ))
     }
 
-    #[tool(description = "Extension statistics (extension, total size, file count).")]
+    #[tool(
+        description = "Extension statistics (extension, total size, file count).",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
     fn extensions(&self) -> String {
         let session = self.session.lock();
         ok_or_err(Ok(session.extensions()))
     }
 
-    #[tool(description = "Export the current snapshot as CSV (WizTree-like columns).")]
+    #[tool(
+        description = "Suggest safe developer build artifact and cache cleanups (target/, node_modules/, .venv, uv/pip/npm/Cargo/HuggingFace caches) with allocated byte totals and restore hints. Paginated.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    fn suggest_cleanups(&self, Parameters(params): Parameters<CleanupsParams>) -> String {
+        let session = self.session.lock();
+        ok_or_err(session.suggest_cleanups(params.offset, params.limit))
+    }
+
+    #[tool(
+        description = "Compare an older baseline snapshot (.edst / .edst.zst) against a target snapshot or the currently loaded scan to see which folders and files grew or shrank. Paginated.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    fn diff_snapshots(&self, Parameters(params): Parameters<DiffSnapshotsParams>) -> String {
+        let session = self.session.lock();
+        ok_or_err(session.diff_snapshots(
+            std::path::Path::new(&params.baseline_path),
+            params.target_path.as_deref().map(std::path::Path::new),
+            params.offset,
+            params.limit,
+            params.dirs_only,
+            params.files_only,
+            params.min_delta,
+            params.sort.as_deref(),
+        ))
+    }
+
+    #[tool(
+        description = "Find exact duplicate files in the current snapshot using 3-phase BLAKE3 hashing while skipping unhydrated OneDrive/cloud placeholders and deduplicating hardlinks. Paginated.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    fn find_duplicates(&self, Parameters(params): Parameters<DuplicatesParams>) -> String {
+        let session = self.session.lock();
+        ok_or_err(session.find_duplicates(params.min_size, params.offset, params.limit))
+    }
+
+    #[tool(
+        description = "Export the current snapshot as CSV (WizTree-like columns).",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
     fn export_csv(&self, Parameters(params): Parameters<ExportCsvParams>) -> String {
         let session = self.session.lock();
         match session.export_csv(std::path::Path::new(&params.path), params.files_only) {
@@ -237,7 +430,15 @@ impl DataTreeMcp {
         }
     }
 
-    #[tool(description = "Open the DataTree GUI on a path or the current snapshot (human bridge).")]
+    #[tool(
+        description = "Open the DataTree GUI on a path or the current snapshot (human bridge).",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
     fn open_gui(&self, Parameters(params): Parameters<OpenGuiParams>) -> String {
         let session = self.session.lock();
         match session.open_gui(params.path.as_deref().map(std::path::Path::new)) {
@@ -247,7 +448,13 @@ impl DataTreeMcp {
     }
 
     #[tool(
-        description = "Prepare a delete plan. mode=trash (default) or permanent. Does not delete. Show the item list to the user, then call confirm_delete."
+        description = "Prepare a delete plan. mode=trash (default) or permanent. Does not delete. Show the item list to the user, then call confirm_delete.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     fn plan_delete(&self, Parameters(params): Parameters<PlanDeleteParams>) -> String {
         let mode = params
@@ -260,7 +467,13 @@ impl DataTreeMcp {
     }
 
     #[tool(
-        description = "Execute a previously returned delete plan. confirm must be TRASH or DELETE PERMANENTLY. Permanent delete also requires DATATREE_ALLOW_PERMANENT_DELETE=1."
+        description = "Execute a previously returned delete plan. confirm must be TRASH or DELETE PERMANENTLY. Permanent delete also requires DATATREE_ALLOW_PERMANENT_DELETE=1.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
     )]
     fn confirm_delete(&self, Parameters(params): Parameters<ConfirmDeleteParams>) -> String {
         let _ = (CONFIRM_TRASH, CONFIRM_PERMANENT, PERMANENT_DELETE_ENV);

@@ -1306,7 +1306,7 @@ dependencies = [
 
 [[package]]
 name = "edirstat"
-version = "2.3.0"
+version = "2.4.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -1331,7 +1331,7 @@ dependencies = [
 
 [[package]]
 name = "edirstat-core"
-version = "2.3.0"
+version = "2.4.0"
 dependencies = [
  "ahash",
  "arc-swap",
@@ -1349,7 +1349,7 @@ dependencies = [
 
 [[package]]
 name = "edirstat-gui"
-version = "2.3.0"
+version = "2.4.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -1394,9 +1394,10 @@ dependencies = [
 
 [[package]]
 name = "edirstat-mcp"
-version = "2.3.0"
+version = "2.4.0"
 dependencies = [
  "anyhow",
+ "blake3",
  "clap",
  "compact_str",
  "crossbeam",
@@ -1404,6 +1405,7 @@ dependencies = [
  "edirstat",
  "edirstat-core",
  "parking_lot",
+ "rayon",
  "rmcp",
  "serde",
  "serde_json",

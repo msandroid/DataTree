@@ -10,7 +10,6 @@ DefaultDirName={autopf}\DataTree
 DefaultGroupName=DataTree
 DisableProgramGroupPage=yes
 LicenseFile=LICENSE
-; Output directory and name
 OutputDir=staging
 OutputBaseFilename=datatree-setup-x86_64
 SetupIconFile=assets\img\icon.ico
@@ -18,6 +17,7 @@ Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
 PrivilegesRequired=admin
+ChangesEnvironment=yes
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -25,6 +25,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 Name: "contextmenu"; Description: "Add ""Scan with DataTree"" to Windows Explorer folder and drive context menus"; GroupDescription: "Windows Explorer Integration:"
+Name: "addpath"; Description: "Add DataTree (datatree & datatree-mcp) to PATH for CLI and AI MCP servers"; GroupDescription: "Command Line & AI Integration:"
 
 [Files]
 Source: "target\release\datatree.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -48,3 +49,51 @@ Root: HKCR; Subkey: "Drive\shell\DataTree\command"; ValueType: string; ValueName
 
 [Run]
 Filename: "{app}\datatree.exe"; Description: "{cm:LaunchProgram,DataTree}"; Flags: nowait postinstall skipifsilent
+
+[Code]
+const
+  EnvKey = 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment';
+
+procedure AddDirToPath(Dir: string);
+var
+  Paths: string;
+begin
+  if not RegQueryStringValue(HKLM, EnvKey, 'Path', Paths) then
+    Paths := '';
+  if Pos(';' + Uppercase(Dir) + ';', ';' + Uppercase(Paths) + ';') > 0 then
+    Exit;
+  if (Paths <> '') and (Paths[Length(Paths)] <> ';') then
+    Paths := Paths + ';';
+  Paths := Paths + Dir;
+  RegWriteExpandStringValue(HKLM, EnvKey, 'Path', Paths);
+end;
+
+procedure RemoveDirFromPath(Dir: string);
+var
+  Paths, UpperPaths, Target: string;
+  P: Integer;
+begin
+  if not RegQueryStringValue(HKLM, EnvKey, 'Path', Paths) then
+    Exit;
+  UpperPaths := ';' + Uppercase(Paths) + ';';
+  Target := ';' + Uppercase(Dir) + ';';
+  P := Pos(Target, UpperPaths);
+  if P = 0 then
+    Exit;
+  Delete(Paths, P, Length(Dir) + 1);
+  if (Length(Paths) > 0) and (Paths[1] = ';') then
+    Delete(Paths, 1, 1);
+  RegWriteExpandStringValue(HKLM, EnvKey, 'Path', Paths);
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if (CurStep = ssPostInstall) and WizardIsTaskSelected('addpath') then
+    AddDirToPath(ExpandConstant('{app}'));
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usPostUninstall then
+    RemoveDirFromPath(ExpandConstant('{app}'));
+end;

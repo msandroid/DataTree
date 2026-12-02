@@ -12,15 +12,17 @@ name = "datatree-mcp"
 path = "src/bin/datatree-mcp.rs"
 
 [dependencies]
-edirstat = { path = "../edirstat", version = "2.3.0", default-features = false }
-edirstat-core = { path = "../edirstat-core", version = "2.3.0" }
+edirstat = { path = "../edirstat", version = "2.4.0", default-features = false }
+edirstat-core = { path = "../edirstat-core", version = "2.4.0" }
 
 anyhow = "1.0.104"
+blake3 = "1.8.7"
 clap = { version = "4.6.6", features = ["derive"] }
 compact_str = "0.10.0"
 crossbeam = "0.8.5"
 directories = "6.0.0"
 parking_lot = { version = "0.12.5", features = ["hardware-lock-elision"] }
+rayon = "1.12.0"
 rmcp = { version = "3.1.2", default-features = false, features = [
     "server",
     "macros",

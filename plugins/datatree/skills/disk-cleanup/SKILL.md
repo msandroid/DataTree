@@ -10,7 +10,7 @@ Destructive MCP tools must never run in one shot. Show the plan to the human, wa
 ## Protocol
 
 1. `scan` (or reuse the current snapshot).
-2. `search` / `top` / `children` to pick candidates.
+2. `suggest_cleanups` / `find_duplicates` / `search` / `top` / `children` to pick candidates. Note: `tool_mediated` cleanup items include a `command` (such as `docker system prune -a`) that the user should run via its owning tool rather than `plan_delete`.
 3. `plan_delete` with `paths` and `mode`:
    - `trash` (default) — Recycle Bin / OS trash.
    - `permanent` — only if `DATATREE_ALLOW_PERMANENT_DELETE=1` is set in the MCP server environment.

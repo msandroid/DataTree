@@ -36,6 +36,7 @@ pub mod explorer;
 pub mod extensions;
 pub mod file_view;
 pub mod fonts;
+pub mod insights;
 pub mod modals;
 pub mod notifications;
 pub mod operations;
@@ -53,6 +54,8 @@ pub enum VisMode {
     Treemap,
     Plots,
     Deduplicator,
+    Cleanups,
+    Diff,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,6 +76,14 @@ pub enum LayoutMode {
 
 /// Host-injected top-panel widget closure (see [`GuiApp::top_panel_prefix`]).
 pub type TopPanelPrefix = Box<dyn FnMut(&mut egui::Ui)>;
+
+/// Explorer view state captured as paths when a rescan starts, re-resolved once
+/// the rescan's final snapshot lands.
+pub(crate) struct PendingViewRestore {
+    pub(crate) from_nodes: std::sync::Weak<crate::arena::NodeStorage>,
+    pub(crate) expanded: HashSet<String, ahash::RandomState>,
+    pub(crate) zoom_path: Option<String>,
+}
 
 #[allow(clippy::struct_excessive_bools)]
 pub struct GuiApp {
@@ -185,8 +196,8 @@ pub struct GuiApp {
     /// Directories that were expanded when a rescan started, captured as paths
     /// (not indices) so they can be re-resolved after the rescan re-indexes the
     /// refreshed subtree. Consumed by the render loop when the next snapshot lands.
-    pub(crate) pending_expand_restore:
-        Option<std::collections::HashSet<String, ahash::RandomState>>,
+    pub(crate) pending_view_restore: Option<PendingViewRestore>,
+    pub(crate) insights: insights::InsightsState,
 
     /// Caches (Node Index, User String, Group String, Permissions String)
     pub(crate) unix_metadata_cache: Option<(u32, String, String, String)>,
@@ -528,7 +539,8 @@ impl GuiApp {
             remember_confirmation: false,
             last_rendered_snapshot_ptr: 0,
             last_extension_stats_ptr: 0,
-            pending_expand_restore: None,
+            pending_view_restore: None,
+            insights: insights::InsightsState::new(),
 
             zoom_path: None,
 
@@ -604,7 +616,8 @@ impl GuiApp {
         self.scroll_to_top_selected = false;
         self.last_rendered_snapshot_ptr = 0;
         self.last_extension_stats_ptr = 0;
-        self.pending_expand_restore = None;
+        self.pending_view_restore = None;
+        self.insights.reset_for_new_scan();
         self.zoom_path = None;
         self.file_view_indices.clear();
         self.file_view_snapshot_ptr = 0;
@@ -787,10 +800,32 @@ impl GuiApp {
     /// Rescans the current scanned root directory if a scan is not already in progress.
     pub fn rescan_current_root(&mut self) {
         let is_scanning = self.shared_state.is_scanning.load(Ordering::SeqCst);
-        let snapshot = self.shared_state.current_snapshot.load();
-        if !is_scanning && !snapshot.nodes.is_empty() && self.scanner.is_some() {
-            self.refresh_directory_subtrees(&[0]);
+        let snapshot = self.shared_state.current_snapshot.load_full();
+        if is_scanning || snapshot.nodes.is_empty() || self.scanner.is_none() {
+            return;
         }
+        let root = PathBuf::from(snapshot.get_full_path(0));
+        if !root.is_dir() {
+            return;
+        }
+        let restore = PendingViewRestore {
+            from_nodes: Arc::downgrade(&snapshot.nodes),
+            expanded: self.expanded_paths(&snapshot),
+            zoom_path: self.zoom_path.clone(),
+        };
+        self.start_scan(root);
+        self.pending_view_restore = Some(restore);
+    }
+
+    pub(crate) fn expanded_paths(
+        &self,
+        snapshot: &crate::arena::FileArenaSnapshot,
+    ) -> HashSet<String, ahash::RandomState> {
+        self.table_state
+            .expanded_rows
+            .iter()
+            .map(|idx| snapshot.get_full_path(idx))
+            .collect()
     }
 
     /// Determines the default snapshot filename given the current scan path.
@@ -1115,6 +1150,14 @@ impl GuiApp {
         if export_btn.inner.clicked() {
             self.prompt_export_csv(snapshot);
             ui.close_kind(egui::UiKind::Menu);
+        }
+
+        if crate::IS_NATIVE {
+            let diff_btn = ui.add_enabled_ui(has_nodes, |ui| ui.button("Compare with Snapshot..."));
+            if diff_btn.inner.clicked() {
+                self.prompt_select_diff_baseline();
+                ui.close_kind(egui::UiKind::Menu);
+            }
         }
 
         ui.separator();
@@ -1522,10 +1565,18 @@ impl GuiApp {
                         });
                     }
                 }
+                VisMode::Cleanups => {
+                    self.render_cleanups_header(ui, snapshot);
+                }
+                VisMode::Diff => {
+                    self.render_diff_header(ui, snapshot);
+                }
             }
 
             // Right side: Active Visualizer Modes
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.selectable_value(&mut self.vis_mode, VisMode::Diff, "Diff");
+                ui.selectable_value(&mut self.vis_mode, VisMode::Cleanups, "Cleanups");
                 // Deduplication requires live filesystem access (native-only)
                 if crate::IS_NATIVE || !crate::HIDE_NA_UI {
                     let res = ui
@@ -1576,6 +1627,38 @@ impl GuiApp {
                     if let Err(e) = self.load_snapshot_bytes(&name, &bytes) {
                         crate::gui::toast_error(format!("Failed to load snapshot: {e}"));
                     }
+                }
+                crate::gui::operations::AppCommand::ElevatedScanCompleted {
+                    root_path,
+                    bytes,
+                    elapsed,
+                } => {
+                    self.insights.elevated_scan_running = false;
+                    let display = root_path.to_string_lossy().into_owned();
+                    match self.load_snapshot_bytes(&display, &bytes) {
+                        Ok(()) => {
+                            self.current_scan_path = Some(root_path);
+                            self.total_scan_duration = Some(elapsed);
+                            self.shared_state
+                                .scan_stats
+                                .scan_engine
+                                .store(crate::state::SCAN_ENGINE_MFT, Ordering::SeqCst);
+                            crate::gui::toast_success(format!(
+                                "Completed elevated MFT scan in {:.2}s",
+                                elapsed.as_secs_f64()
+                            ));
+                        }
+                        Err(e) => {
+                            crate::gui::toast_error(format!(
+                                "Failed to load elevated MFT snapshot: {e}"
+                            ));
+                        }
+                    }
+                }
+                crate::gui::operations::AppCommand::ElevatedScanFailed(msg) => {
+                    self.insights.elevated_scan_running = false;
+                    self.scan_start_time = None;
+                    crate::gui::toast_warning(msg);
                 }
                 crate::gui::operations::AppCommand::RefreshSubtrees(dirs) => {
                     self.refresh_directory_subtrees(&dirs);
@@ -1878,9 +1961,10 @@ impl eframe::App for GuiApp {
         // Process any deferred command line paths on the first draw pass
         self.process_pending_initial_path();
 
-        // Fetch current snapshot
-        let snapshot = self.shared_state.current_snapshot.load();
+        // Fetch current snapshot. Load `is_scanning` first so `!is_scanning`
+        // guarantees `snapshot` is final for view restoration.
         let is_scanning = self.shared_state.is_scanning.load(Ordering::SeqCst);
+        let snapshot = self.shared_state.current_snapshot.load();
         let snapshot_ptr = std::sync::Arc::as_ptr(&snapshot.nodes) as usize;
 
         // Escape: always allowed to dismiss active modal or clear search focus/query
@@ -2059,22 +2143,30 @@ impl eframe::App for GuiApp {
             }
         }
 
-        if self.last_rendered_snapshot_ptr != snapshot_ptr {
-            self.table_state.filter_cache_dirty = true;
-            // A rescan re-indexes every node under the refreshed directory, which
-            // would otherwise collapse the expanded folders there. If a rescan
-            // captured the expanded paths, re-resolve them against this snapshot.
-            if let Some(paths) = self.pending_expand_restore.take() {
-                self.table_state.expanded_rows.clear();
-                self.table_state.expanded_rows.insert(0); // keep the scan root expanded
-                for path in &paths {
-                    if let Some(idx) = snapshot.resolve_path_index(path)
-                        && idx != 0
-                    {
-                        self.table_state.expanded_rows.insert(idx);
-                    }
+        if !is_scanning
+            && let Some(restore) = self.pending_view_restore.take_if(|restore| {
+                !std::ptr::eq(restore.from_nodes.as_ptr(), Arc::as_ptr(&snapshot.nodes))
+            })
+        {
+            self.table_state.expanded_rows.clear();
+            self.table_state.expanded_rows.insert(0);
+            for path in &restore.expanded {
+                if let Some(idx) = snapshot.resolve_path_index(path)
+                    && idx != 0
+                {
+                    self.table_state.expanded_rows.insert(idx);
                 }
             }
+            if let Some(path) = restore.zoom_path
+                && let Some(idx) = snapshot.resolve_path_index(&path)
+            {
+                self.treemap_chart.zoom_root = idx;
+                self.zoom_path = Some(path);
+            }
+        }
+
+        if self.last_rendered_snapshot_ptr != snapshot_ptr {
+            self.table_state.filter_cache_dirty = true;
             if let Some(ref path) = self.zoom_path {
                 if let Some(idx) = snapshot.resolve_path_index(path) {
                     self.treemap_chart.zoom_root = idx;
@@ -2499,6 +2591,7 @@ impl eframe::App for GuiApp {
                 ui.label(t!("scan-engine-label", {
                     "engine" => engine_name
                 }));
+                self.update_and_draw_volume_status(ui, &snapshot, is_scanning, engine);
 
                 if is_scanning && let Some(start) = self.scan_start_time {
                     let elapsed = start.elapsed();
@@ -2957,6 +3050,12 @@ impl GuiApp {
                 VisMode::Deduplicator => {
                     self.render_deduplicator_tab(ui, snapshot);
                 }
+                VisMode::Cleanups => {
+                    self.render_cleanups_tab(ui, snapshot);
+                }
+                VisMode::Diff => {
+                    self.render_diff_tab(ui, snapshot);
+                }
             }
         });
     }
@@ -3065,7 +3164,12 @@ impl GuiApp {
                 ui.separator();
 
                 // Right Extensions Panel inside the bottom section if not collapsed
-                if !self.right_panel_collapsed && self.vis_mode != VisMode::Deduplicator {
+                if !self.right_panel_collapsed
+                    && !matches!(
+                        self.vis_mode,
+                        VisMode::Deduplicator | VisMode::Cleanups | VisMode::Diff
+                    )
+                {
                     egui::Panel::right("windirstat_extensions_panel")
                         .resizable(true)
                         .default_size(210.0)
@@ -3220,6 +3324,12 @@ impl GuiApp {
                     }
                     VisMode::Deduplicator => {
                         self.render_deduplicator_tab(ui, snapshot);
+                    }
+                    VisMode::Cleanups => {
+                        self.render_cleanups_tab(ui, snapshot);
+                    }
+                    VisMode::Diff => {
+                        self.render_diff_tab(ui, snapshot);
                     }
                 }
             });

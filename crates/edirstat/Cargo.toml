@@ -35,8 +35,8 @@ online = ["gui", "edirstat-gui/online"]
 profile-tracy = ["tracy-client", "gui", "edirstat-gui/profile-tracy"]
 
 [dependencies]
-edirstat-core = { path = "../edirstat-core", version = "2.3.0" }
-edirstat-gui = { path = "../edirstat-gui", version = "2.3.0", default-features = false, optional = true }
+edirstat-core = { path = "../edirstat-core", version = "2.4.0" }
+edirstat-gui = { path = "../edirstat-gui", version = "2.4.0", default-features = false, optional = true }
 
 ahash = "0.8.12"
 anyhow = "1.0.104"

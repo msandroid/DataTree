@@ -67,6 +67,12 @@ pub struct ScanSummary {
     pub allocated: u64,
     pub elapsed_ms: f64,
     pub node_count: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub volume_total_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub volume_free_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub volume_unaccounted_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -139,6 +145,61 @@ pub struct DeleteFailure {
     pub path: String,
     pub error: String,
     pub permission_denied: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CleanupItemView {
+    pub rule_id: String,
+    pub tier: String,
+    pub title: String,
+    pub path: String,
+    pub size: u64,
+    pub allocated: u64,
+    pub age_days: Option<u32>,
+    pub restore_hint: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CleanupPageView {
+    pub total: u64,
+    pub offset: u32,
+    pub limit: u32,
+    pub regenerable_bytes: u64,
+    pub regenerable_allocated_bytes: u64,
+    pub tool_mediated_bytes: u64,
+    pub tool_mediated_allocated_bytes: u64,
+    pub items: Vec<CleanupItemView>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiffPageView {
+    pub summary: edirstat_core::diff::DiffSummary,
+    pub total: u64,
+    pub offset: u32,
+    pub limit: u32,
+    pub items: Vec<edirstat_core::diff::DiffEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DuplicateGroupView {
+    pub size: u64,
+    pub allocated_each: u64,
+    pub distinct_inodes: u64,
+    pub reclaimable_size: u64,
+    pub reclaimable_allocated: u64,
+    pub files: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DuplicatesPageView {
+    pub total_groups: u64,
+    pub total_reclaimable_size: u64,
+    pub total_reclaimable_allocated: u64,
+    pub offset: u32,
+    pub limit: u32,
+    pub groups: Vec<DuplicateGroupView>,
 }
 
 #[must_use]

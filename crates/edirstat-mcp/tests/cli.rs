@@ -146,3 +146,96 @@ fn test_session_trash_deletes_file() -> Result<(), Box<dyn std::error::Error>> {
     let _ = std::fs::remove_dir_all(&temp_dir);
     Ok(())
 }
+
+#[test]
+fn test_cleanups_and_duplicates_cli() -> Result<(), Box<dyn std::error::Error>> {
+    let temp_dir = fresh_temp_dir("mcp_cli_cleanups_dups")?;
+    std::fs::write(temp_dir.join("Cargo.toml"), b"[package]\nname = \"demo\"\n")?;
+    let target_dir = temp_dir.join("target");
+    std::fs::create_dir_all(&target_dir)?;
+    let big_payload = vec![b'A'; 1_200_000];
+    std::fs::write(target_dir.join("artifact_a.bin"), &big_payload)?;
+    std::fs::write(temp_dir.join("artifact_copy.bin"), &big_payload)?;
+
+    let clean_out = mcp_cli()
+        .arg("cleanups")
+        .arg("--path")
+        .arg(&temp_dir)
+        .arg("--json")
+        .output()?;
+    assert!(
+        clean_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&clean_out.stderr)
+    );
+    let clean_json = parse_json(&clean_out)?;
+    assert!(
+        clean_json["total"].as_u64().unwrap_or(0) >= 1,
+        "{clean_json}"
+    );
+    assert_eq!(
+        clean_json["items"][0]["rule_id"].as_str(),
+        Some("rust-target")
+    );
+
+    let dup_out = mcp_cli()
+        .arg("duplicates")
+        .arg("--path")
+        .arg(&temp_dir)
+        .arg("--min-size")
+        .arg("100000")
+        .arg("--json")
+        .output()?;
+    assert!(
+        dup_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&dup_out.stderr)
+    );
+    let dup_json = parse_json(&dup_out)?;
+    assert_eq!(dup_json["total_groups"].as_u64(), Some(1), "{dup_json}");
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    Ok(())
+}
+
+#[test]
+fn test_diff_snapshots_session_and_cli() -> Result<(), Box<dyn std::error::Error>> {
+    let temp_dir = fresh_temp_dir("mcp_cli_diff")?;
+    let scan_dir = temp_dir.join("tree");
+    std::fs::create_dir_all(&scan_dir)?;
+    std::fs::write(scan_dir.join("a.bin"), vec![1u8; 4096])?;
+
+    let base_snap = temp_dir.join("base.edst.zst");
+    let mut session = edirstat_mcp::Session::new();
+    session.scan(&scan_dir, false)?;
+    session.save_snapshot_file(&base_snap, true)?;
+
+    std::fs::write(scan_dir.join("added.bin"), vec![2u8; 16_384])?;
+
+    let diff_out = mcp_cli()
+        .arg("diff")
+        .arg("--baseline")
+        .arg(&base_snap)
+        .arg("--path")
+        .arg(&scan_dir)
+        .arg("--json")
+        .output()?;
+    assert!(
+        diff_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&diff_out.stderr)
+    );
+    let diff_json = parse_json(&diff_out)?;
+    assert_eq!(
+        diff_json["summary"]["added_count"].as_u64(),
+        Some(1),
+        "{diff_json}"
+    );
+    assert!(
+        diff_json["summary"]["delta_size"].as_i64().unwrap_or(0) >= 16_384,
+        "{diff_json}"
+    );
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    Ok(())
+}

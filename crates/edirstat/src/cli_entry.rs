@@ -6,8 +6,10 @@ use std::{
 use clap::Parser;
 
 use crate::{
+    arena::{FileArenaSnapshot, NodeStorage, clean_unc_path, precompute_dir_counts},
+    cleanup,
     coordinator::{Coordinator, SharedState},
-    csv,
+    csv, diff,
     engine::scanner::EngineScanController,
     gui::{self, GuiApp},
     snapshot,
@@ -45,6 +47,14 @@ struct Args {
     /// CSV export lists files only (File View)
     #[arg(long)]
     files_only: bool,
+
+    /// Analyze developer build caches and reclaimable directories; print JSON and exit
+    #[arg(long)]
+    cleanups: bool,
+
+    /// Compare the target directory or snapshot against a baseline snapshot (.edst/.edst.zst); print JSON and exit
+    #[arg(long)]
+    diff: Option<PathBuf>,
 
     /// Disable Zstd compression for the output snapshot file (saves as uncompressed .edst)
     #[arg(long)]
@@ -216,6 +226,139 @@ fn scan_directory(
     Ok(shared_state)
 }
 
+fn load_or_scan_snapshot(
+    path: &Path,
+    same_filesystem: bool,
+) -> Result<Arc<FileArenaSnapshot>, Box<dyn std::error::Error>> {
+    let is_snap_ext = path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("edst") || ext.eq_ignore_ascii_case("zst"));
+    if path.is_file() && is_snap_ext {
+        let (arena, pool) = snapshot::load_snapshot(path)?;
+        let dir_counts = Arc::new(precompute_dir_counts(arena.nodes()));
+        return Ok(Arc::new(FileArenaSnapshot {
+            nodes: Arc::new(NodeStorage::Mmapped(arena)),
+            string_pool: Arc::new(pool),
+            dir_counts,
+        }));
+    }
+    let shared = scan_directory(path, same_filesystem)?;
+    Ok(shared.current_snapshot.load_full())
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn run_cleanups(path: &Path, same_filesystem: bool) -> Result<(), Box<dyn std::error::Error>> {
+    if !path.exists() {
+        return Err(format!("Error: Path does not exist: {}", path.display()).into());
+    }
+    let snap = load_or_scan_snapshot(path, same_filesystem)?;
+    let report = cleanup::analyze(&snap, &cleanup::CleanupContext::current());
+    print!(
+        "{{\"regenerable_bytes\":{},\"regenerable_allocated_bytes\":{},\"tool_mediated_bytes\":{},\"tool_mediated_allocated_bytes\":{},\"findings\":[",
+        report.regenerable_bytes,
+        report.regenerable_allocated_bytes,
+        report.tool_mediated_bytes,
+        report.tool_mediated_allocated_bytes
+    );
+    for (idx, f) in report.findings.iter().enumerate() {
+        if idx > 0 {
+            print!(",");
+        }
+        let raw_full = snap.get_full_path(f.node_index);
+        let full = clean_unc_path(&raw_full);
+        let cmd_json = f
+            .rule
+            .command
+            .map_or_else(|| "null".to_string(), |c| format!("\"{}\"", json_escape(c)));
+        let age_json = f
+            .age_days
+            .map_or_else(|| "null".to_string(), |d| d.to_string());
+        print!(
+            "{{\"rule_id\":\"{}\",\"tier\":\"{}\",\"title\":\"{}\",\"path\":\"{}\",\"size\":{},\"allocated\":{},\"age_days\":{},\"command\":{}}}",
+            json_escape(f.rule.id),
+            f.rule.tier.as_str(),
+            json_escape(f.rule.title),
+            json_escape(&full),
+            f.size,
+            f.allocated,
+            age_json,
+            cmd_json
+        );
+    }
+    println!("]}}");
+    Ok(())
+}
+
+fn run_diff_cli(
+    baseline_path: &Path,
+    target_path: &Path,
+    same_filesystem: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !baseline_path.exists() {
+        return Err(format!(
+            "Error: Baseline snapshot does not exist: {}",
+            baseline_path.display()
+        )
+        .into());
+    }
+    if !target_path.exists() {
+        return Err(format!(
+            "Error: Target path does not exist: {}",
+            target_path.display()
+        )
+        .into());
+    }
+    let baseline = load_or_scan_snapshot(baseline_path, same_filesystem)?;
+    let current = load_or_scan_snapshot(target_path, same_filesystem)?;
+    let report = diff::diff_snapshots(&baseline, &current, &diff::DiffOptions::default());
+    let s = &report.summary;
+    print!(
+        "{{\"summary\":{{\"old_root\":\"{}\",\"new_root\":\"{}\",\"old_size\":{},\"new_size\":{},\"delta_size\":{},\"old_allocated\":{},\"new_allocated\":{},\"delta_allocated\":{},\"added_count\":{},\"removed_count\":{},\"grew_count\":{},\"shrank_count\":{}}},\"entries\":[",
+        json_escape(&s.old_root),
+        json_escape(&s.new_root),
+        s.old_size,
+        s.new_size,
+        s.delta_size,
+        s.old_allocated,
+        s.new_allocated,
+        s.delta_allocated,
+        s.added_count,
+        s.removed_count,
+        s.grew_count,
+        s.shrank_count
+    );
+    for (idx, e) in report.entries.iter().take(100).enumerate() {
+        if idx > 0 {
+            print!(",");
+        }
+        print!(
+            "{{\"rel_path\":\"{}\",\"full_path\":\"{}\",\"is_dir\":{},\"kind\":\"{}\",\"delta_size\":{},\"delta_allocated\":{}}}",
+            json_escape(&e.rel_path),
+            json_escape(&e.full_path),
+            e.is_dir,
+            e.kind.as_str(),
+            e.delta_size,
+            e.delta_allocated
+        );
+    }
+    println!("]}}");
+    Ok(())
+}
+
 fn run_export(
     scan_path: &Path,
     export_path: &Path,
@@ -345,6 +488,25 @@ pub fn run_main() -> anyhow::Result<()> {
 
     if args.bench_ui {
         run_ui_bench(args.path, args.same_filesystem).map_err(|e| anyhow::anyhow!("{e}"))?;
+        return Ok(());
+    }
+
+    if args.cleanups {
+        let scan_path = args.path.unwrap_or_else(|| {
+            eprintln!("Error: A path or snapshot must be provided with --cleanups.");
+            std::process::exit(1);
+        });
+        run_cleanups(&scan_path, args.same_filesystem).map_err(|e| anyhow::anyhow!("{e}"))?;
+        return Ok(());
+    }
+
+    if let Some(ref baseline_path) = args.diff {
+        let target_path = args.path.unwrap_or_else(|| {
+            eprintln!("Error: A target directory or snapshot must be provided with --diff.");
+            std::process::exit(1);
+        });
+        run_diff_cli(baseline_path, &target_path, args.same_filesystem)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
         return Ok(());
     }
 

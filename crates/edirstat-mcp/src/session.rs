@@ -11,10 +11,12 @@ use edirstat_core::snapshot::{load_snapshot, save_snapshot};
 use parking_lot::Mutex;
 
 use crate::delete::{self, DeletePlan};
+use crate::duplicates;
 use crate::error::ApiError;
 use crate::model::{
-    DeleteModeArg, DeletePlanView, DeleteResult, ExtensionInfo, NodeInfo, Page, ScanStatus,
-    ScanSummary, SortKey, VolumeInfo, engine_name,
+    CleanupItemView, CleanupPageView, DeleteModeArg, DeletePlanView, DeleteResult, DiffPageView,
+    DuplicatesPageView, ExtensionInfo, NodeInfo, Page, ScanStatus, ScanSummary, SortKey,
+    VolumeInfo, clamp_limit, engine_name,
 };
 use crate::query;
 use crate::volumes;
@@ -147,10 +149,27 @@ impl Session {
         }
         let root = &snapshot.nodes[0];
         let stats = &self.shared.scan_stats;
+        let root_path_clean = clean_unc_path(&snapshot.get_full_path(0)).into_owned();
         let path = self.scan_path.as_ref().map_or_else(
-            || clean_unc_path(&snapshot.get_full_path(0)).into_owned(),
+            || root_path_clean.clone(),
             |p| clean_unc_path(&p.to_string_lossy()).into_owned(),
         );
+        let root_alloc = if root.allocated > 0 {
+            root.allocated
+        } else {
+            root.size
+        };
+        let (volume_total_bytes, volume_free_bytes, volume_unaccounted_bytes) =
+            match_volume_root(&root_path_clean).map_or((None, None, None), |vol| {
+                let used = vol.total_bytes.saturating_sub(vol.available_bytes);
+                let unaccounted = used.saturating_sub(root_alloc);
+                (
+                    Some(vol.total_bytes),
+                    Some(vol.available_bytes),
+                    Some(unaccounted),
+                )
+            });
+
         Ok(ScanSummary {
             path,
             engine: engine_name(stats.scan_engine.load(Ordering::SeqCst)).to_owned(),
@@ -160,6 +179,9 @@ impl Session {
             allocated: root.allocated,
             elapsed_ms: self.last_elapsed_ms,
             node_count: snapshot.nodes.len() as u64,
+            volume_total_bytes,
+            volume_free_bytes,
+            volume_unaccounted_bytes,
         })
     }
 
@@ -275,6 +297,143 @@ impl Session {
         }
         Ok(result)
     }
+
+    pub fn suggest_cleanups(
+        &self,
+        offset: u32,
+        limit: Option<u32>,
+    ) -> Result<CleanupPageView, ApiError> {
+        let snapshot = self.shared.current_snapshot.load();
+        if snapshot.nodes.is_empty() {
+            return Err(ApiError::msg(
+                "No snapshot loaded. Call scan or load_snapshot first.",
+            ));
+        }
+        let ctx = edirstat_core::cleanup::CleanupContext::current();
+        let report = edirstat_core::cleanup::analyze(&snapshot, &ctx);
+        let total = report.findings.len() as u64;
+        let limit = clamp_limit(limit);
+        let start = (offset as usize).min(report.findings.len());
+        let end = (start + limit as usize).min(report.findings.len());
+
+        let items = report.findings[start..end]
+            .iter()
+            .map(|f| CleanupItemView {
+                rule_id: f.rule.id.to_owned(),
+                tier: f.rule.tier.as_str().to_owned(),
+                title: f.rule.title.to_owned(),
+                path: clean_unc_path(&snapshot.get_full_path(f.node_index)).into_owned(),
+                size: f.size,
+                allocated: f.allocated,
+                age_days: f.age_days,
+                restore_hint: f.rule.restore_hint.to_owned(),
+                command: f.rule.command.map(str::to_owned),
+            })
+            .collect();
+
+        Ok(CleanupPageView {
+            total,
+            offset,
+            limit,
+            regenerable_bytes: report.regenerable_bytes,
+            regenerable_allocated_bytes: report.regenerable_allocated_bytes,
+            tool_mediated_bytes: report.tool_mediated_bytes,
+            tool_mediated_allocated_bytes: report.tool_mediated_allocated_bytes,
+            items,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn diff_snapshots(
+        &self,
+        baseline_path: &Path,
+        target_path: Option<&Path>,
+        offset: u32,
+        limit: Option<u32>,
+        dirs_only: bool,
+        files_only: bool,
+        min_delta: Option<u64>,
+        sort: Option<&str>,
+    ) -> Result<DiffPageView, ApiError> {
+        let baseline_snap = load_snapshot_as_arena(baseline_path)?;
+        let current_snap = if let Some(tp) = target_path {
+            Arc::new(load_snapshot_as_arena(tp)?)
+        } else {
+            let loaded = self.shared.current_snapshot.load_full();
+            if loaded.nodes.is_empty() {
+                return Err(ApiError::msg(
+                    "No target snapshot loaded. Pass target_path or call scan/load_snapshot first.",
+                ));
+            }
+            loaded
+        };
+
+        let include_dirs = !files_only || dirs_only;
+        let include_files = !dirs_only || files_only;
+        let options = edirstat_core::diff::DiffOptions {
+            include_dirs,
+            include_files,
+            min_abs_delta: min_delta.unwrap_or(1).max(1),
+            sort: edirstat_core::diff::DiffSortOrder::parse(sort),
+        };
+        let report = edirstat_core::diff::diff_snapshots(&baseline_snap, &current_snap, &options);
+        let total = report.entries.len() as u64;
+        let limit = clamp_limit(limit);
+        let start = (offset as usize).min(report.entries.len());
+        let end = (start + limit as usize).min(report.entries.len());
+
+        Ok(DiffPageView {
+            summary: report.summary,
+            total,
+            offset,
+            limit,
+            items: report.entries[start..end].to_vec(),
+        })
+    }
+
+    pub fn find_duplicates(
+        &self,
+        min_size: Option<u64>,
+        offset: u32,
+        limit: Option<u32>,
+    ) -> Result<DuplicatesPageView, ApiError> {
+        let snapshot = self.shared.current_snapshot.load();
+        if snapshot.nodes.is_empty() {
+            return Err(ApiError::msg(
+                "No snapshot loaded. Call scan or load_snapshot first.",
+            ));
+        }
+        let min_bytes = min_size.unwrap_or(1_048_576);
+        Ok(duplicates::find_duplicates(
+            &snapshot, min_bytes, offset, limit,
+        ))
+    }
+}
+
+fn load_snapshot_as_arena(path: &Path) -> Result<FileArenaSnapshot, ApiError> {
+    let (arena, string_pool) = load_snapshot(path)?;
+    let dir_counts = Arc::new(precompute_dir_counts(arena.nodes()));
+    Ok(FileArenaSnapshot {
+        nodes: Arc::new(NodeStorage::Mmapped(arena)),
+        string_pool: Arc::new(string_pool),
+        dir_counts,
+    })
+}
+
+fn match_volume_root(root_path_clean: &str) -> Option<VolumeInfo> {
+    let norm = |s: &str| {
+        let replaced = clean_unc_path(s).replace('\\', "/");
+        let trimmed = replaced.trim_end_matches('/');
+        if trimmed.is_empty() {
+            "/".to_owned()
+        } else {
+            trimmed.to_ascii_lowercase()
+        }
+    };
+    let target = norm(root_path_clean);
+    volumes::list_volumes()
+        .into_iter()
+        .find(|v| norm(&v.mount_point) == target)
 }
 
 #[must_use]

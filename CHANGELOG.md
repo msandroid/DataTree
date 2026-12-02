@@ -2,6 +2,26 @@
 
 ---
 
+## [v2.4.0] - 2026-12-02
+
+**DataTree 2.4.0 adds developer cache Cleanups, Snapshot Diff growth analysis, non-admin Windows UAC elevated `$MFT` scanning, volume `<Free Space>` & `<Unaccounted / System>` visibility, expanded MCP tools (`suggest_cleanups`, `diff_snapshots`, `find_duplicates`) with MCP 2026 Tool Annotations, and zero-setup SHA-256-verified binary bootstrap in the VS Code / Cursor extension.**
+
+### Added
+
+- **Cleanups Engine, GUI Tab, CLI & MCP (`suggest_cleanups`):** Built-in rulepack detecting regenerable project artifacts (`target/`, `node_modules/`, `.next/`, `.nuxt/`, `.turbo/`, `.gradle/`, `.venv`, `__pycache__`, Unity `Library/`, Unreal `Intermediate/` & `DerivedDataCache/`) and global caches (`Cargo`, `uv`, `pip`, `npm`, `pnpm`, `yarn`, `Gradle`, `Maven`, `NuGet`, `HuggingFace`, `Go`, `Xcode DerivedData`, Windows `CrashDumps`) plus tool-mediated stores (`Docker WSL2`, `pacman`, `apt`, `dnf`, `journald`) with both logical and `allocated` byte totals.
+- **Snapshot Diff / Growth Analysis (`diff_snapshots` & `--diff`):** Compare an older `.edst` / `.edst.zst` baseline snapshot against a live directory or newer snapshot in the GUI (`Diff` tab & `File -> Compare with Snapshot...`), CLI (`datatree <target> --diff <baseline>`), and MCP (`diff_snapshots`).
+- **MCP 3-Phase BLAKE3 Duplicate Detection (`find_duplicates`) & Tool Annotations:** Added `find_duplicates` (skipping `FLAG_DATALESS` cloud placeholders and deduplicating OS hardlinks) and annotated all 19 MCP tools with `readOnlyHint`, `destructiveHint`, `idempotentHint`, and `openWorldHint`.
+- **Non-Admin GUI + On-Demand Elevated `$MFT` Scan (Windows UAC Split):** Added `"Scan with MFT (Admin UAC)"` in the Scan Options dialog and `"Elevate to MFT (UAC)"` in the status bar when running in `Walk` mode, executing a short-lived elevated `$MFT` helper while keeping the GUI window non-elevated (preserving Explorer drag-and-drop).
+- **Volume Capacity Breakdown (`Free` & `System/VSS`):** Volume root scans now surface `Free` and `Unaccounted (System Volume Information / VSS Shadow Copies / FS Metadata)` bytes in both the GUI status bar and `datatree-mcp` `summary` / `scan`.
+- **Zero-Setup Extension Bootstrap & Package Manifests:** `extensions/datatree` now automatically downloads and SHA-256-verifies the matching GitHub Release archive into `globalStorageUri` when `datatree-mcp` is not on `PATH`. Added an optional `PATH` registration task to `installer.iss` plus Scoop (`packaging/scoop/datatree.json`) and Winget (`packaging/winget/msandroid.DataTree.yaml`) manifests.
+
+### Fixed
+
+- **Full-Root Rescan View Restoration & Arena Hygiene:** Full rescans now run multi-threaded without leaving orphaned nodes in the arena while restoring expanded folders and treemap zoom (`PendingViewRestore`).
+- **Explorer Row Selection & Hover Layering:** Reserved background paint slots before row layout so opaque Light and High-Contrast row highlights render beneath text and icons.
+
+---
+
 ## [v2.3.0] - 2026-12-02
 
 **DataTree 2.3.0 introduces the `datatree-mcp` AI agent bridge and IDE plugins, major scan speedups across NTFS `$MFT`, parallel directory walk, and arena string interning, full desktop builds on stable Rust without nightly compiler flags, and OneDrive/cloud placeholder protection during `$MFT` scans.**

@@ -24,6 +24,7 @@
 
 pub mod cli;
 pub mod delete;
+pub mod duplicates;
 pub mod error;
 pub mod install;
 pub mod mcp;

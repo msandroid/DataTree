@@ -27,7 +27,9 @@
 #![allow(clippy::too_many_lines)]
 
 pub mod arena;
+pub mod cleanup;
 pub mod csv;
+pub mod diff;
 pub mod error;
 pub mod file_id;
 pub mod fs_utils;

@@ -38,7 +38,7 @@
 pub mod cli_entry;
 pub mod engine;
 
-pub use edirstat_core::{EdirstatError, arena, csv, fs_utils, snapshot, time_utils};
+pub use edirstat_core::{EdirstatError, arena, cleanup, csv, diff, fs_utils, snapshot, time_utils};
 pub use engine::{coordinator, traversal};
 
 #[cfg(feature = "gui")]

@@ -1,0 +1,30 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.singleton.1.9.0.schema.json
+PackageIdentifier: msandroid.DataTree
+PackageVersion: 2.4.0
+PackageLocale: en-US
+Publisher: msandroid
+PublisherUrl: https://github.com/msandroid
+PublisherSupportUrl: https://github.com/msandroid/DataTree/issues
+PackageName: DataTree
+PackageUrl: https://github.com/msandroid/DataTree
+License: MIT
+LicenseUrl: https://github.com/msandroid/DataTree/blob/main/LICENSE
+ShortDescription: Fast Windows disk usage analyzer with NTFS MFT support, treemap GUI, and AI MCP server.
+Tags:
+  - disk-usage
+  - storage
+  - treemap
+  - ntfs
+  - mcp
+  - cleanup
+Installers:
+  - Architecture: x64
+    InstallerType: inno
+    Scope: machine
+    InstallerUrl: https://github.com/msandroid/DataTree/releases/download/v2.4.0/datatree-2.4.0-setup-x86_64.exe
+    InstallerSha256: 38537C5C0DF53B8BB40213AC11BC6554EA153A45B1DAAAEE60E7B65B5DEB4F9A
+    Commands:
+      - datatree
+      - datatree-mcp
+ManifestType: singleton
+ManifestVersion: 1.9.0

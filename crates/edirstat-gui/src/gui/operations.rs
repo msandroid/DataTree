@@ -49,6 +49,14 @@ pub enum AppCommand {
         name: String,
         bytes: Vec<u8>,
     },
+    /// Completed elevated `$MFT` helper scan (Windows UAC split).
+    ElevatedScanCompleted {
+        root_path: std::path::PathBuf,
+        bytes: Vec<u8>,
+        elapsed: std::time::Duration,
+    },
+    /// Cancelled or failed elevated `$MFT` helper scan.
+    ElevatedScanFailed(String),
 }
 
 // Helper to retrieve the current snapshot safely

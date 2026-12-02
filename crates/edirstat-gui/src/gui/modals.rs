@@ -2278,7 +2278,7 @@ impl GuiApp {
                                     }
 
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        let target_path = self.scan_path_input.trim();
+                                        let target_path = self.scan_path_input.trim().to_owned();
                                         let can_scan = is_valid && self.scanner.is_some();
                                         let res_scan = ui.add_enabled(can_scan, egui::Button::new(t!("modal-scan-options-scan-btn")));
                                         let res_scan = if self.scanner.is_none() {
@@ -2287,7 +2287,7 @@ impl GuiApp {
                                             res_scan
                                         };
                                         if res_scan.clicked() {
-                                            let path = std::path::PathBuf::from(target_path);
+                                            let path = std::path::PathBuf::from(&target_path);
                                             #[cfg(not(target_family = "wasm"))]
                                             let path = if crate::gui::operations::is_macos_sandbox()
                                                 && std::fs::read_dir(&path).is_err()
@@ -2305,6 +2305,23 @@ impl GuiApp {
                                             };
                                             self.start_scan(path);
                                             self.active_modal = None;
+                                        }
+
+                                        #[cfg(target_os = "windows")]
+                                        {
+                                            let res_uac = ui
+                                                .add_enabled(
+                                                    can_scan && !self.insights.elevated_scan_running,
+                                                    egui::Button::new("Scan with MFT (Admin UAC)"),
+                                                )
+                                                .on_hover_text(
+                                                    "Run a one-shot elevated $MFT helper scan while keeping this GUI window non-elevated.",
+                                                );
+                                            if res_uac.clicked() {
+                                                let path = std::path::PathBuf::from(target_path);
+                                                self.start_elevated_mft_scan(path, ctx.clone());
+                                                self.active_modal = None;
+                                            }
                                         }
                                     });
                                 });
@@ -2332,13 +2349,11 @@ impl GuiApp {
         // Snapshot the currently-expanded folders as *paths* (not indices) so the
         // render loop can re-expand them after the rescan re-indexes the target
         // subtrees. See the update loop in `GuiApp` / `resolve_path_index`.
-        let expanded_paths: std::collections::HashSet<String, ahash::RandomState> = self
-            .table_state
-            .expanded_rows
-            .iter()
-            .map(|idx| current_snap.get_full_path(idx))
-            .collect();
-        self.pending_expand_restore = Some(expanded_paths);
+        self.pending_view_restore = Some(super::PendingViewRestore {
+            from_nodes: Arc::downgrade(&current_snap.nodes),
+            expanded: self.expanded_paths(&current_snap),
+            zoom_path: None,
+        });
 
         // Classify each target: re-scan directories that still exist, and prune
         // any that have been deleted/moved since the last scan.
@@ -2402,8 +2417,9 @@ impl GuiApp {
                         files_removed += 1;
                     }
                 }
-                // A pruned directory itself is gone for good, so account for it.
-                if path_opt.is_none() && cloned_nodes[dir_idx as usize].is_directory() {
+                // The target directory itself goes too: a pruned one is gone for good,
+                // and `walk_dir` counts a re-walked one again.
+                if cloned_nodes[dir_idx as usize].is_directory() {
                     dirs_removed += 1;
                 }
 

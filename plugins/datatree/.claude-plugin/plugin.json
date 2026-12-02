@@ -2,7 +2,7 @@
   "$schema": "https://json.schemastore.org/claude-code-plugin-manifest.json",
   "name": "datatree",
   "displayName": "DataTree",
-  "version": "2.3.0",
+  "version": "2.4.0",
   "description": "Local disk usage analysis for humans and AI agents. Scan folders, query size/allocated, search, export CSV, and delete only after a two-step confirm.",
   "author": {
     "name": "msandroid",

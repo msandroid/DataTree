@@ -32,7 +32,9 @@ pub mod gui;
 pub mod preferences;
 pub mod stats;
 
-pub use edirstat_core::{EdirstatError, arena, csv, file_id, snapshot, state, time_utils};
+pub use edirstat_core::{
+    EdirstatError, arena, cleanup, csv, diff, file_id, snapshot, state, time_utils,
+};
 pub use gui::theme as colors;
 
 pub use gui::{GuiApp, Locale};

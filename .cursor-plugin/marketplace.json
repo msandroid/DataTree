@@ -12,7 +12,7 @@
       "name": "datatree",
       "source": "plugins/datatree",
       "description": "Local disk usage MCP server and skills for scan, search, and confirmed cleanup.",
-      "version": "2.3.0",
+      "version": "2.4.0",
       "homepage": "https://github.com/msandroid/DataTree",
       "repository": "https://github.com/msandroid/DataTree",
       "license": "MIT",
