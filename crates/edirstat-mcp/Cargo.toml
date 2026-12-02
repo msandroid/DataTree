@@ -12,8 +12,8 @@ name = "datatree-mcp"
 path = "src/bin/datatree-mcp.rs"
 
 [dependencies]
-edirstat = { path = "../edirstat", version = "2.2.0", default-features = false }
-edirstat-core = { path = "../edirstat-core", version = "2.2.0" }
+edirstat = { path = "../edirstat", version = "2.3.0", default-features = false }
+edirstat-core = { path = "../edirstat-core", version = "2.3.0" }
 
 anyhow = "1.0.104"
 clap = { version = "4.6.6", features = ["derive"] }

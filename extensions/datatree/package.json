@@ -2,7 +2,7 @@
   "name": "datatree",
   "displayName": "DataTree",
   "description": "Disk usage analysis for humans and AI agents. Registers the DataTree MCP server and commands to scan a folder, open the GUI, and show a summary.",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "publisher": "msandroid",
   "license": "MIT",
   "engines": {

@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: "Optional tag/version override (e.g. v2.2.0)"
+        description: "Optional tag/version override (e.g. v2.3.0)"
         required: false
         type: string
 
@@ -105,22 +105,21 @@ jobs:
   build-linux:
     name: Package Linux (tar.gz, .deb, .rpm)
     runs-on: ubuntu-latest
-    container:
-      image: registry.gitlab.com/xangelix-pub/containers/arch-rust-nightly-pin-common:latest
-      options: --user root
 
     steps:
       - name: Checkout Source Code
         uses: actions/checkout@v7
 
-      - name: Configure Git Safe Directory
-        run: git config --global --add safe.directory "*"
+      - name: Install Rust Toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
 
       - name: Cache dependencies
         uses: swatinem/rust-cache@v2
 
       - name: Install Packaging Dependencies
-        run: pacman -Syu --noconfirm --needed dpkg rpm-tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends dpkg rpm
 
       - name: Compile Release Binaries
         run: cargo build --release -p edirstat -p edirstat-mcp

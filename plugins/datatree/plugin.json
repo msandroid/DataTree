@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "datatree",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "displayName": "DataTree",
   "description": "Local disk usage analysis for humans and AI agents. Scan folders, query size/allocated, search with *.iso and a>=1g, export CSV, and delete only after a two-step confirm.",
   "author": {

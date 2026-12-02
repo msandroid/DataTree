@@ -2,6 +2,34 @@
 
 ---
 
+## [v2.3.0] - 2026-12-02
+
+**DataTree 2.3.0 introduces the `datatree-mcp` AI agent bridge and IDE plugins, major scan speedups across NTFS `$MFT`, parallel directory walk, and arena string interning, full desktop builds on stable Rust without nightly compiler flags, and OneDrive/cloud placeholder protection during `$MFT` scans.**
+
+### Added
+
+- **AI Agent Bridge (`datatree-mcp`):** Added stdio MCP server and JSON CLI (`datatree-mcp`, or `datatree mcp`) providing paginated volume inspection, async/sync scanning, snapshot load/save, path summaries, search operators (`*.iso`, `<100m`, `a>=1g`), top-N rankings, extension breakdowns, CSV export, GUI handoff, and two-step human-confirmed deletion (`plan_delete` -> `confirm_delete`).
+- **Editor & Agent Plugins:** Added ready-to-install plugin and extension packages under `plugins/datatree` (Claude Code, Cursor, Codex, Antigravity) and `extensions/datatree` (VS Code / Cursor).
+- **Windows Explorer Context Menu Integration:** Added an optional `"Scan with DataTree"` folder and drive context-menu registration task to `installer.iss`.
+
+### Performance
+
+- **NTFS `$MFT` Pipeline Acceleration (~2.5x faster):** Replaced per-chunk Rayon heap allocations with thread-local accumulators, enlarged raw `$MFT` read buffers from 8 MiB to 32 MiB, hoisted UTF-16 scratch buffers outside the record loop, and computed directory counts directly in the assembly pass.
+- **Parallel Directory Walk Tuning:** Added a LIFO worker queue with thread-private stacks, bounded Windows walk concurrency (`clamp(4, 8)`) to eliminate NTFS kernel lock contention on high-core hybrid CPUs, removed mutex convoying around `Condvar` notifications, and skipped redundant Win32 directory handle opens for non-reparse directories.
+- **`FastStringPoolBuilder` Interning (~2.2x build, ~8-10x snapshot clone):** Replaced `xgx_intern` during scan ingestion with an open-addressed hash table storing a 32-bit upper hash tag per slot to avoid arena cache misses on probe collisions, and switched coordinator parent maps to `ahash`.
+
+### Changed
+
+- **Stable Rust Desktop Builds:** Replaced `#![feature(windows_by_handle)]` with `winapi-util` (gated on `FILE_ATTRIBUTE_REPARSE_POINT` during directory walks) and upgraded `egui-table-kit` to `0.7`, allowing Windows, Linux, and macOS desktop binaries to build on **stable** Rust (`rust-toolchain.toml`).
+- **CI & Release Automation:** Migrated Linux CI/Release jobs to native `ubuntu-latest`, pinned `cargo-about 0.9.2`, guarded upstream-only Cloudflare deploys, and updated `release.yml` to publish portable archives, Windows Inno Setup installers, Linux `.deb`/`.rpm` packages, macOS bundles, and `SHA256SUMS.txt`.
+
+### Fixed
+
+- **NTFS `$MFT` Cloud Placeholder & Symlink Flags:** Extracted DOS attributes (`FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS`, `FILE_ATTRIBUTE_RECALL_ON_OPEN`, `FILE_ATTRIBUTE_OFFLINE`) and `$REPARSE_POINT` tags (`IO_REPARSE_TAG_CLOUD*`, `IO_REPARSE_TAG_SYMLINK`, `IO_REPARSE_TAG_MOUNT_POINT`) in the `$MFT` fast path so post-scan deduplication never triggers unwanted OneDrive/Cloud Files hydration.
+- **Hardlink-Aware Deduplicator Selection Totals:** Fixed reclaimable space totals for user-selected duplicate rows when hardlink groups are partially selected, and guarded `flat_rows` indexing against concurrent state updates.
+
+---
+
 ## [v2.2.0] - 2026-09-06
 
 **eDirStat 2.2.0 brings interactive treemap zoom with breadcrumb navigation, ten new languages (now 18 total) with automatic system locale detection, native file manager revealing, visual badges for cloud placeholders and special files, full Mac App Store / Apple App Sandbox packaging, a privacy policy with in-app legal notices, and hardened filesystem deletion and deduplication.**

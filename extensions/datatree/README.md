@@ -22,8 +22,8 @@ Copy this folder into the editor extensions directory and reload:
 
 ```powershell
 # VS Code
-Copy-Item -Recurse extensions\datatree "$env:USERPROFILE\.vscode\extensions\msandroid.datatree-2.2.0"
+Copy-Item -Recurse extensions\datatree "$env:USERPROFILE\.vscode\extensions\msandroid.datatree-2.3.0"
 
 # Cursor
-Copy-Item -Recurse extensions\datatree "$env:USERPROFILE\.cursor\extensions\msandroid.datatree-2.2.0"
+Copy-Item -Recurse extensions\datatree "$env:USERPROFILE\.cursor\extensions\msandroid.datatree-2.3.0"
 ```
